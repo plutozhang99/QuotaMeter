@@ -75,10 +75,28 @@ private struct V2ToV3ProviderConfigurationMigration: DocumentMigration {
     }
 }
 
+/// A missing schedule means "due now". This gives existing installations one
+/// best-effort catch-up on launch without inventing a persisted wall-clock value.
+private struct V3ToV4RefreshScheduleMigration: DocumentMigration {
+    let sourceVersion = 3
+    let destinationVersion = 4
+    func migrate(_ data: Data) throws -> Data {
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MigrationError.malformedEnvelope
+        }
+        object["schemaVersion"] = destinationVersion
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+}
+
 public struct SequentialDocumentMigrator: Sendable {
     private let migrations: [Int: any DocumentMigration]
     public init(migrations: [any DocumentMigration] = []) {
-        var indexed: [Int: any DocumentMigration] = [1: V1ToV2CredentialTagMigration(), 2: V2ToV3ProviderConfigurationMigration()]
+        var indexed: [Int: any DocumentMigration] = [
+            1: V1ToV2CredentialTagMigration(),
+            2: V2ToV3ProviderConfigurationMigration(),
+            3: V3ToV4RefreshScheduleMigration(),
+        ]
         for migration in migrations { indexed[migration.sourceVersion] = migration }
         self.migrations = indexed
     }

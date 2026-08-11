@@ -133,6 +133,7 @@ public actor ProviderInstanceManager {
                 replacement.latestSnapshot = nil
                 replacement.latestError = nil
                 replacement.latestRefresh = nil
+                replacement.refreshSchedule = nil
                 replacement.latestAlertEpisode = nil
             }
             proposed.instances[index] = replacement

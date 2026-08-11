@@ -118,7 +118,7 @@ public enum RequestSafety {
         case 402: .insufficient
         case 403: .forbidden
         case 429: quota ? .insufficient : .rateLimited(retryAfter: retryAfter)
-        case 500, 503, 504: .serviceUnavailable(status: status, retryAfter: retryAfter)
+        case 500, 502, 503, 504: .serviceUnavailable(status: status, retryAfter: retryAfter)
         default: .invalidResponse(.providerRejected)
         }
     }

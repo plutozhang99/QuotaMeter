@@ -1,8 +1,9 @@
 import Foundation
 
 public enum SchemaConstants {
-    public static let currentVersion = 3
+    public static let currentVersion = 4
     public static let maximumWidgetInstances = 4
+    public static let maximumRetryAttempt = 31
 }
 
 public enum ProductConstants {
@@ -65,17 +66,23 @@ public struct ProviderInstance: Codable, Equatable, Identifiable, Sendable {
     public var latestSnapshot: UsageSnapshot?
     public var latestError: ProviderFailure?
     public var latestRefresh: RefreshState?
+    /// Latest-only automatic scheduling state. It contains no request or provider data.
+    public var refreshSchedule: RefreshSchedule?
     public var latestAlertEpisode: AlertEpisode?
 
-    public init(id: UUID = UUID(), providerID: String, displayName: String, credential: CredentialReference = .none, configuration: ProviderConfiguration? = nil, latestSnapshot: UsageSnapshot? = nil, latestError: ProviderFailure? = nil, latestRefresh: RefreshState? = nil, latestAlertEpisode: AlertEpisode? = nil) {
+    public init(id: UUID = UUID(), providerID: String, displayName: String, credential: CredentialReference = .none, configuration: ProviderConfiguration? = nil, latestSnapshot: UsageSnapshot? = nil, latestError: ProviderFailure? = nil, latestRefresh: RefreshState? = nil, refreshSchedule: RefreshSchedule? = nil, latestAlertEpisode: AlertEpisode? = nil) {
         self.id = id; self.providerID = providerID; self.displayName = displayName; self.credential = credential; self.configuration = configuration
-        self.latestSnapshot = latestSnapshot; self.latestError = latestError; self.latestRefresh = latestRefresh; self.latestAlertEpisode = latestAlertEpisode
+        self.latestSnapshot = latestSnapshot; self.latestError = latestError; self.latestRefresh = latestRefresh; self.refreshSchedule = refreshSchedule; self.latestAlertEpisode = latestAlertEpisode
     }
 
     func validated() throws -> Self {
         guard !providerID.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw SchemaError.emptyProviderID }
         if let configuration {
             guard providerID == configuration.canonicalProviderID else { throw SchemaError.providerIdentityMismatch }
+        }
+        if let schedule = refreshSchedule,
+           !(0...SchemaConstants.maximumRetryAttempt).contains(schedule.retryAttempt) {
+            throw SchemaError.invalidRefreshSchedule
         }
         var copy = self
         if let snapshot = latestSnapshot { copy.latestSnapshot = try snapshot.normalized() }
@@ -197,6 +204,20 @@ public struct RefreshState: Codable, Equatable, Sendable {
     public init(attemptedAt: Date? = nil, outcome: Outcome = .never) { self.attemptedAt = attemptedAt; self.outcome = outcome }
 }
 
+public struct RefreshSchedule: Codable, Equatable, Sendable {
+    public var nextAutomaticRefreshAt: Date?
+    public var retryAttempt: Int
+    public var serverCooldownUntil: Date?
+    public var automaticBlocked: Bool
+
+    public init(nextAutomaticRefreshAt: Date? = nil, retryAttempt: Int = 0, serverCooldownUntil: Date? = nil, automaticBlocked: Bool = false) {
+        self.nextAutomaticRefreshAt = nextAutomaticRefreshAt
+        self.retryAttempt = retryAttempt
+        self.serverCooldownUntil = serverCooldownUntil
+        self.automaticBlocked = automaticBlocked
+    }
+}
+
 public struct AlertEpisode: Codable, Equatable, Sendable {
     public var metricID: String
     public var startedAt: Date
@@ -207,4 +228,5 @@ public struct AlertEpisode: Codable, Equatable, Sendable {
 public enum SchemaError: Error, Equatable, Sendable {
     case unsupportedVersion(Int), tooManyWidgetInstances, duplicateWidgetInstanceID, duplicateInstanceID, unknownWidgetInstance
     case duplicateMetricID, emptyProviderID, providerIdentityMismatch, emptyMetricIdentity, invalidBasisPoints, invalidDecimalString, emptyMetricUnit
+    case invalidRefreshSchedule
 }

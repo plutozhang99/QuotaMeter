@@ -26,8 +26,8 @@ private func sampleDocument() -> SettingsDocument {
 }
 
 @Test func futureVersionIsRefused() throws {
-    let data = Data(#"{"schemaVersion":4}"#.utf8)
-    #expect(throws: MigrationError.futureVersion(found: 4, current: 3)) {
+    let data = Data(#"{"schemaVersion":5}"#.utf8)
+    #expect(throws: MigrationError.futureVersion(found: 5, current: 4)) {
         try SequentialDocumentMigrator().decode(data)
     }
 }
@@ -74,7 +74,7 @@ private struct V0ToV1: DocumentMigration {
     let old = try JSONSerialization.data(withJSONObject: object)
     #expect(throws: MigrationError.missingMigration(from: 0)) { try SequentialDocumentMigrator().decode(old) }
     let migrated = try SequentialDocumentMigrator(migrations: [V0ToV1()]).decode(old)
-    #expect(migrated.schemaVersion == 3)
+    #expect(migrated.schemaVersion == 4)
 }
 
 @Test func atomicFailureLeavesOldDocumentReadable() async throws {

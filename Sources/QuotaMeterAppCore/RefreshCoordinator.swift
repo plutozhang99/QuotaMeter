@@ -5,11 +5,56 @@ public enum RefreshCoordinatorError: Error, Equatable, Sendable {
     case instanceNotFound
     case staleResult
     case invalidAdapterOutput
+    case notDue(until: Date)
+    case serverCooldown(until: Date)
+    case automaticBlocked
+    case shuttingDown
 }
 
-/// Coordinates user-initiated refreshes. Progress is deliberately task-local: no
-/// ambiguous "attempting" state is persisted, and cancellation leaves the prior
-/// persisted refresh state untouched.
+private actor RefreshArbiter {
+    private var held = false
+    private var order: [UUID] = []
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+
+    func acquire() async throws {
+        let id = UUID()
+        try Task.checkCancellation()
+        try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                if !held {
+                    held = true
+                    continuation.resume()
+                } else {
+                    order.append(id)
+                    waiters[id] = continuation
+                }
+            }
+        } onCancel: {
+            Task { await self.cancelWaiter(id) }
+        }
+    }
+
+    func release() {
+        while let id = order.first {
+            order.removeFirst()
+            if let continuation = waiters.removeValue(forKey: id) {
+                continuation.resume()
+                return
+            }
+        }
+        held = false
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let continuation = waiters.removeValue(forKey: id) else { return }
+        order.removeAll { $0 == id }
+        continuation.resume(throwing: CancellationError())
+    }
+}
+
+/// Serializes every manual and automatic request globally (limit one), while
+/// preserving same-instance deduplication. Networking remains outside storage;
+/// commits retain the original revision and provider identity CAS boundary.
 public actor RefreshCoordinator {
     private struct Flight: Sendable {
         let token: UUID
@@ -19,23 +64,36 @@ public actor RefreshCoordinator {
     private let store: AtomicSettingsStore
     private let registry: AdapterRegistry
     private let client: any HTTPClient
+    private let timing: RefreshTiming
+    private enum Admission { case accepting, draining, shutDown }
+    private let arbiter = RefreshArbiter()
     private var flights: [UUID: Flight] = [:]
+    private var admission = Admission.accepting
 
-    public init(store: AtomicSettingsStore, registry: AdapterRegistry = .init(), client: any HTTPClient = URLSessionHTTPClient()) {
-        self.store = store; self.registry = registry; self.client = client
+    public init(store: AtomicSettingsStore, registry: AdapterRegistry = .init(), client: any HTTPClient = URLSessionHTTPClient(), timing: RefreshTiming = .init()) {
+        self.store = store; self.registry = registry; self.client = client; self.timing = timing
     }
 
-    /// Simultaneous calls for one instance share one request. Cancelling any waiter
-    /// cancels that per-instance request; callers can also use `cancel(instanceID:)`.
     @discardableResult
-    public func refresh(instanceID: UUID) async throws -> UsageSnapshot {
+    public func refresh(instanceID: UUID, trigger: RefreshTrigger = .manual) async throws -> UsageSnapshot {
+        guard case .accepting = admission else { throw RefreshCoordinatorError.shuttingDown }
         if let flight = flights[instanceID] {
             return try await awaitFlight(flight, instanceID: instanceID, ownsCleanup: false)
         }
         let token = UUID()
-        let store = self.store, registry = self.registry, client = self.client
+        let store = self.store, registry = self.registry, client = self.client, timing = self.timing, arbiter = self.arbiter
         let task = Task {
-            try await Self.performRefresh(instanceID: instanceID, store: store, registry: registry, client: client)
+            try await arbiter.acquire()
+            do {
+                try Task.checkCancellation()
+                let result = try await Self.performRefresh(instanceID: instanceID, trigger: trigger, store: store,
+                                                           registry: registry, client: client, timing: timing)
+                await arbiter.release()
+                return result
+            } catch {
+                await arbiter.release()
+                throw error
+            }
         }
         let flight = Flight(token: token, task: task)
         flights[instanceID] = flight
@@ -44,36 +102,70 @@ public actor RefreshCoordinator {
 
     public func cancel(instanceID: UUID) { flights[instanceID]?.task.cancel() }
 
-    public func isRefreshing(instanceID: UUID) -> Bool { flights[instanceID] != nil }
-
-    private func awaitFlight(_ flight: Flight, instanceID: UUID, ownsCleanup: Bool) async throws -> UsageSnapshot {
-        defer {
-            if ownsCleanup, flights[instanceID]?.token == flight.token { flights[instanceID] = nil }
+    /// Closes admission before canceling and joining every submitted request,
+    /// including arbiter waiters. Admission reopens only after the drain is done.
+    public func cancelAllAndWait() async {
+        switch admission {
+        case .shutDown: return
+        case .draining:
+            while case .draining = admission { await Task.yield() }
+            return
+        case .accepting: admission = .draining
         }
-        return try await withTaskCancellationHandler {
-            try await flight.task.value
-        } onCancel: {
-            flight.task.cancel()
-        }
+        await drainFlights()
+        if case .draining = admission { admission = .accepting }
     }
 
-    private static func performRefresh(
-        instanceID: UUID,
-        store: AtomicSettingsStore,
-        registry: AdapterRegistry,
-        client: any HTTPClient
-    ) async throws -> UsageSnapshot {
+    /// Permanent application shutdown boundary. Calls queued before or during
+    /// this method are either joined or rejected; admission never reopens.
+    public func shutdownAndWait() async {
+        while case .draining = admission { await Task.yield() }
+        guard case .accepting = admission else { return }
+        admission = .shutDown
+        await drainFlights()
+    }
+
+    public func isAcceptingRefreshes() -> Bool {
+        if case .accepting = admission { return true }
+        return false
+    }
+    public func isRefreshing(instanceID: UUID) -> Bool { flights[instanceID] != nil }
+
+    private func drainFlights() async {
+        let pending = flights
+        for flight in pending.values { flight.task.cancel() }
+        for flight in pending.values { _ = await flight.task.result }
+        for (id, flight) in pending where flights[id]?.token == flight.token { flights[id] = nil }
+    }
+
+    private func awaitFlight(_ flight: Flight, instanceID: UUID, ownsCleanup: Bool) async throws -> UsageSnapshot {
+        defer { if ownsCleanup, flights[instanceID]?.token == flight.token { flights[instanceID] = nil } }
+        return try await withTaskCancellationHandler { try await flight.task.value } onCancel: { flight.task.cancel() }
+    }
+
+    private static func performRefresh(instanceID: UUID, trigger: RefreshTrigger, store: AtomicSettingsStore,
+                                       registry: AdapterRegistry, client: any HTTPClient, timing: RefreshTiming) async throws -> UsageSnapshot {
         let initial = try await store.read()
         guard let source = initial.instances.first(where: { $0.id == instanceID }) else { throw RefreshCoordinatorError.instanceNotFound }
-        let adapter = try registry.adapter(for: source)
-        let credential = try AdapterCredential(reference: source.credential)
+        let now = timing.now()
+        switch RefreshSchedulePolicy.decision(for: source.refreshSchedule, trigger: trigger, now: now) {
+        case .refresh: break
+        case let .wait(until):
+            if source.refreshSchedule?.serverCooldownUntil == until { throw RefreshCoordinatorError.serverCooldown(until: until) }
+            throw RefreshCoordinatorError.notDue(until: until)
+        case .automaticBlocked: throw RefreshCoordinatorError.automaticBlocked
+        }
         let identity = Identity(instance: source)
-        let attemptedAt = Date()
+        let attemptedAt = now
 
         do {
+            let adapter = try registry.adapter(for: source)
+            let credential = try AdapterCredential(reference: source.credential)
             let output = try await adapter.fetch(credential: credential, using: client)
             try Task.checkCancellation()
             let snapshot = try persistedSnapshot(from: output, adapter: adapter, configuration: source.configuration)
+            let completedAt = timing.now()
+            let schedule = RefreshSchedulePolicy.success(at: completedAt)
             do {
                 _ = try await store.update { document in
                     guard document.revision == initial.revision,
@@ -82,23 +174,24 @@ public actor RefreshCoordinator {
                     document.instances[index].latestSnapshot = snapshot
                     document.instances[index].latestError = nil
                     document.instances[index].latestRefresh = .init(attemptedAt: attemptedAt, outcome: .succeeded)
+                    document.instances[index].refreshSchedule = schedule
                 }
             } catch let error as StorageError {
                 guard case .postRenameDurability = error else { throw error }
                 let visible = try await store.read()
-                guard let instance = visible.instances.first(where: { $0.id == instanceID }),
-                      Identity(instance: instance) == identity,
-                      snapshotsMatch(instance.latestSnapshot, snapshot),
-                      instance.latestError == nil,
-                      instance.latestRefresh?.outcome == .succeeded,
-                      datesMatch(instance.latestRefresh?.attemptedAt, attemptedAt) else { throw error }
+                guard let instance = visible.instances.first(where: { $0.id == instanceID }), Identity(instance: instance) == identity,
+                      snapshotsMatch(instance.latestSnapshot, snapshot), instance.latestError == nil,
+                      instance.latestRefresh?.outcome == .succeeded, datesMatch(instance.latestRefresh?.attemptedAt, attemptedAt),
+                      schedulesMatch(instance.refreshSchedule, schedule) else { throw error }
             }
             return snapshot
         } catch is CancellationError {
             throw CancellationError()
         } catch {
+            try Task.checkCancellation()
             let originalError = error
-            let failure = safeFailure(for: error)
+            let failure = safeFailure(for: error, at: attemptedAt)
+            let schedule = RefreshSchedulePolicy.failure(error, previous: source.refreshSchedule, at: timing.now(), jitter: timing.jitter())
             do {
                 _ = try await store.update { document in
                     guard document.revision == initial.revision,
@@ -106,30 +199,24 @@ public actor RefreshCoordinator {
                           Identity(instance: document.instances[index]) == identity else { throw RefreshCoordinatorError.staleResult }
                     document.instances[index].latestError = failure
                     document.instances[index].latestRefresh = .init(attemptedAt: attemptedAt, outcome: .failed)
-                    // latestSnapshot intentionally remains last-known-good.
+                    document.instances[index].refreshSchedule = schedule
                 }
-            } catch let stale as RefreshCoordinatorError {
-                throw stale
-            } catch let storage as StorageError {
+            } catch let stale as RefreshCoordinatorError { throw stale }
+            catch let storage as StorageError {
                 if case .postRenameDurability = storage {
                     let visible = try await store.read()
-                    guard let instance = visible.instances.first(where: { $0.id == instanceID }),
-                          Identity(instance: instance) == identity,
-                          instance.latestError?.code == failure.code,
-                          instance.latestError?.userMessage == failure.userMessage,
-                          instance.latestRefresh?.outcome == .failed,
-                          datesMatch(instance.latestRefresh?.attemptedAt, attemptedAt) else { throw storage }
+                    guard let instance = visible.instances.first(where: { $0.id == instanceID }), Identity(instance: instance) == identity,
+                          instance.latestError?.code == failure.code, instance.latestError?.userMessage == failure.userMessage,
+                          instance.latestRefresh?.outcome == .failed, datesMatch(instance.latestRefresh?.attemptedAt, attemptedAt),
+                          schedulesMatch(instance.refreshSchedule, schedule) else { throw storage }
                 } else { throw storage }
             }
             throw originalError
         }
     }
 
-    nonisolated static func persistedSnapshot(
-        from output: [AdapterSnapshot],
-        adapter: any ProviderAdapter,
-        configuration: ProviderConfiguration?
-    ) throws -> UsageSnapshot {
+    nonisolated static func persistedSnapshot(from output: [AdapterSnapshot], adapter: any ProviderAdapter,
+                                              configuration: ProviderConfiguration?) throws -> UsageSnapshot {
         let expectedStableID: String
         switch configuration {
         case .preset(.deepSeek): expectedStableID = ProviderIdentifiers.deepSeek
@@ -138,51 +225,51 @@ public actor RefreshCoordinator {
         case .generic: expectedStableID = ProviderIdentifiers.genericJSON
         case nil: throw RefreshCoordinatorError.invalidAdapterOutput
         }
-        guard output.count == 1,
-              output[0].stableID == expectedStableID,
-              output[0].provenance.providerID == adapter.providerID else {
-            throw RefreshCoordinatorError.invalidAdapterOutput
-        }
+        guard output.count == 1, output[0].stableID == expectedStableID,
+              output[0].provenance.providerID == adapter.providerID else { throw RefreshCoordinatorError.invalidAdapterOutput }
         let metrics = output.flatMap(\.metrics).sorted { $0.id < $1.id }
-        guard !metrics.isEmpty, Set(metrics.map(\.id)).count == metrics.count else {
-            throw RefreshCoordinatorError.invalidAdapterOutput
-        }
+        guard !metrics.isEmpty, Set(metrics.map(\.id)).count == metrics.count else { throw RefreshCoordinatorError.invalidAdapterOutput }
         return try UsageSnapshot(capturedAt: output.map(\.provenance.fetchedAt).max() ?? .now, metrics: metrics).normalized()
     }
 
     private static func datesMatch(_ lhs: Date?, _ rhs: Date) -> Bool {
-        guard let lhs else { return false }
-        return abs(lhs.timeIntervalSince(rhs)) < 0.01
+        guard let lhs else { return false }; return abs(lhs.timeIntervalSince(rhs)) < 0.01
     }
-
     private static func snapshotsMatch(_ lhs: UsageSnapshot?, _ rhs: UsageSnapshot) -> Bool {
-        guard let lhs else { return false }
-        return lhs.metrics == rhs.metrics && datesMatch(lhs.capturedAt, rhs.capturedAt)
+        guard let lhs else { return false }; return lhs.metrics == rhs.metrics && datesMatch(lhs.capturedAt, rhs.capturedAt)
     }
-
-    private static func safeFailure(for error: Error) -> ProviderFailure {
-        let code: String
-        switch error {
-        case AdapterError.unauthorized: code = "unauthorized"
-        case AdapterError.forbidden: code = "forbidden"
-        case AdapterError.insufficient: code = "insufficient"
-        case AdapterError.rateLimited: code = "rate_limited"
-        case AdapterError.serviceUnavailable: code = "service_unavailable"
-        case AdapterError.responseTooLarge: code = "response_too_large"
-        case AdapterError.unsafeRequest: code = "unsafe_request"
-        case AdapterError.transport: code = "transport"
-        case AdapterError.invalidResponse: code = "invalid_response"
-        default: code = "refresh_failed"
+    private static func schedulesMatch(_ lhs: RefreshSchedule?, _ rhs: RefreshSchedule) -> Bool {
+        guard let lhs else { return false }
+        func close(_ a: Date?, _ b: Date?) -> Bool {
+            switch (a, b) {
+            case let (a?, b?): abs(a.timeIntervalSince(b)) < 0.01
+            case (nil, nil): true
+            default: false
+            }
         }
-        return .init(code: code, userMessage: "Refresh failed")
+        return close(lhs.nextAutomaticRefreshAt, rhs.nextAutomaticRefreshAt)
+            && lhs.retryAttempt == rhs.retryAttempt
+            && close(lhs.serverCooldownUntil, rhs.serverCooldownUntil)
+            && lhs.automaticBlocked == rhs.automaticBlocked
+    }
+    private static func safeFailure(for error: Error, at date: Date) -> ProviderFailure {
+        let code: String = switch error {
+        case AdapterError.unauthorized: "unauthorized"
+        case AdapterError.forbidden: "forbidden"
+        case AdapterError.insufficient: "insufficient"
+        case AdapterError.rateLimited: "rate_limited"
+        case AdapterError.serviceUnavailable: "service_unavailable"
+        case AdapterError.responseTooLarge: "response_too_large"
+        case AdapterError.unsafeRequest: "unsafe_request"
+        case AdapterError.transport: "transport"
+        case AdapterError.invalidResponse: "invalid_response"
+        default: "refresh_failed"
+        }
+        return .init(occurredAt: date, code: code, userMessage: "Refresh failed")
     }
 
     private struct Identity: Equatable, Sendable {
-        let providerID: String
-        let configuration: ProviderConfiguration?
-        let credential: CredentialReference
-        init(instance: ProviderInstance) {
-            providerID = instance.providerID; configuration = instance.configuration; credential = instance.credential
-        }
+        let providerID: String; let configuration: ProviderConfiguration?; let credential: CredentialReference
+        init(instance: ProviderInstance) { providerID = instance.providerID; configuration = instance.configuration; credential = instance.credential }
     }
 }

@@ -5,9 +5,51 @@ import ServiceManagement
 import QuotaMeterDomain
 import QuotaMeterAppCore
 
+@MainActor
+final class QuotaMeterLifecycleDelegate: NSObject, NSApplicationDelegate {
+    var onLaunch: (() async -> Void)?
+    var onShutdown: (() async -> Void)?
+    private enum TerminationState { case idle, pending, safe }
+    private var terminationState = TerminationState.idle
+    private var launchTask: Task<Void, Never>?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        guard case .idle = terminationState else { return }
+        launchTask = Task { await onLaunch?() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        switch terminationState {
+        case .safe: return .terminateNow
+        case .pending: return .terminateLater
+        case .idle:
+            guard let onShutdown else { return .terminateNow }
+            terminationState = .pending
+            let launchTask = self.launchTask
+            self.launchTask = nil
+            launchTask?.cancel()
+            Task {
+                _ = await launchTask?.result
+                await onShutdown()
+                terminationState = .safe
+                sender.reply(toApplicationShouldTerminate: true)
+            }
+            return .terminateLater
+        }
+    }
+}
+
 @main
 struct QuotaMeterApp: App {
-    @State private var model = AppModel()
+    @NSApplicationDelegateAdaptor(QuotaMeterLifecycleDelegate.self) private var lifecycleDelegate
+    @State private var model: AppModel
+
+    init() {
+        let model = AppModel()
+        _model = State(initialValue: model)
+        lifecycleDelegate.onLaunch = { [weak model] in await model?.applicationDidLaunch() }
+        lifecycleDelegate.onShutdown = { [weak model] in await model?.shutdown() }
+    }
 
     var body: some Scene {
         MenuBarExtra("QuotaMeter", systemImage: "gauge.with.dots.needle.50percent") {
@@ -56,7 +98,7 @@ private struct MenuContent: View {
             Divider()
             Button("Refresh All") { Task { await model.refreshAll() } }.disabled(model.refreshableInstances.isEmpty)
             SettingsLink { Text("Settings…") }
-            Button("Quit") { NSApplication.shared.terminate(nil) }
+            Button("Quit") { model.quit() }
         }
         .padding().frame(width: 310)
     }
@@ -318,11 +360,14 @@ final class AppModel {
     var message: String?
     var refreshing = Set<UUID>()
     var launchAtLogin = false
+    private var shuttingDown = false
 
     private let store: AtomicSettingsStore?
     private let manager: ProviderInstanceManager?
     private let coordinator: RefreshCoordinator?
+    private let refreshLifecycle: AutomaticRefreshApplicationLifecycle?
     private let loginCoordinator: LaunchAtLoginCoordinator?
+    private var lifecycleObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
     var instances: [ProviderInstance] { document.instances }
     var refreshableInstances: [ProviderInstance] { instances.filter { refreshAvailability(for: $0).canRefresh } }
@@ -334,19 +379,57 @@ final class AppModel {
 
     init() {
         guard let url = try? SettingsLocation.appGroupURL() else {
-            store = nil; manager = nil; coordinator = nil; loginCoordinator = nil; return
+            store = nil; manager = nil; coordinator = nil; refreshLifecycle = nil; loginCoordinator = nil; return
         }
         let store = AtomicSettingsStore(fileURL: url)
         let registry = AdapterRegistry()
         let client = URLSessionHTTPClient()
+        let coordinator = RefreshCoordinator(store: store, registry: registry, client: client)
         self.store = store
         self.manager = ProviderInstanceManager(store: store, registry: registry)
-        self.coordinator = RefreshCoordinator(store: store, registry: registry, client: client)
+        self.coordinator = coordinator
+        let scheduler = AutomaticRefreshScheduler(store: store, coordinator: coordinator)
+        self.refreshLifecycle = AutomaticRefreshApplicationLifecycle(scheduler: scheduler)
         self.loginCoordinator = LaunchAtLoginCoordinator(store: store, service: MainAppLoginService())
+
+        let center = NotificationCenter.default
+        lifecycleObservers.append((center, center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.refreshLifecycle?.catchUp() }
+        }))
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        lifecycleObservers.append((workspaceCenter, workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in await self?.refreshLifecycle?.catchUp() }
+        }))
+    }
+
+    /// Unconditional app-delegate launch path; it does not depend on either
+    /// SwiftUI scene being presented and therefore also runs for launch-at-login.
+    fileprivate func applicationDidLaunch() async {
+        guard !shuttingDown, !Task.isCancelled else { return }
+        await refreshLifecycle?.launch { [weak self] _ in
+            await self?.automaticRefreshCompleted()
+        }
+        guard !shuttingDown, !Task.isCancelled else { return }
+        await load()
+    }
+
+    private func automaticRefreshCompleted() async {
+        guard !shuttingDown else { return }
+        await reloadAfterRefresh()
+    }
+
+    fileprivate func shutdown() async {
+        guard !shuttingDown else { return }
+        shuttingDown = true
+        let observers = lifecycleObservers
+        lifecycleObservers.removeAll()
+        for observer in observers { observer.center.removeObserver(observer.token) }
+        await refreshLifecycle?.shutdown()
+        await coordinator?.shutdownAndWait()
     }
 
     func load() async {
-        guard !isLoading else { return }
+        guard !shuttingDown, !isLoading else { return }
         guard let manager else { loadError = "Shared settings container is unavailable."; return }
         isLoading = true; message = nil; defer { isLoading = false }
         do {
@@ -364,6 +447,7 @@ final class AppModel {
     }
 
     func save(_ input: ProviderInstanceInput) async throws {
+        guard !shuttingDown else { throw CancellationError() }
         guard let manager else { throw StorageError.appGroupUnavailable }
         message = nil
         do {
@@ -377,21 +461,21 @@ final class AppModel {
     }
 
     func delete(_ id: UUID) async {
-        guard let manager else { return }
+        guard !shuttingDown, let manager else { return }
         message = nil
         do { document = try await manager.delete(id: id, expectedRevision: document.revision); message = nil; relevantCommit() }
         catch { let operationMessage = Self.safeMessage(error); await load(); message = operationMessage }
     }
 
     func setWidget(_ id: UUID, selected: Bool) async {
-        guard let manager else { return }
+        guard !shuttingDown, let manager else { return }
         message = nil
         do { document = try await manager.setWidgetSelection(id: id, selected: selected, expectedRevision: document.revision); message = nil; relevantCommit() }
         catch { let operationMessage = Self.safeMessage(error); await load(); message = operationMessage }
     }
 
     func toggleRefresh(_ id: UUID) {
-        guard let coordinator else { return }
+        guard !shuttingDown, let coordinator else { return }
         if refreshing.contains(id) {
             Task { await coordinator.cancel(instanceID: id) }
         } else if let instance = instances.first(where: { $0.id == id }) {
@@ -402,7 +486,7 @@ final class AppModel {
     }
 
     func refresh(_ id: UUID) async {
-        guard let coordinator, let instance = instances.first(where: { $0.id == id }), refreshAvailability(for: instance).canRefresh else { return }
+        guard !shuttingDown, let coordinator, let instance = instances.first(where: { $0.id == id }), refreshAvailability(for: instance).canRefresh else { return }
         message = nil
         refreshing.insert(id); defer { refreshing.remove(id) }
         do { _ = try await coordinator.refresh(instanceID: id); await reloadAfterRefresh(); message = nil }
@@ -411,18 +495,19 @@ final class AppModel {
     }
 
     func refreshAll() async {
+        guard !shuttingDown else { return }
         message = nil
-        // Manual-only bounded concurrency; background scheduling remains M3.
-        let ids = refreshableInstances.map(\.id)
+        // Calls may be submitted together, but the shared coordinator arbiter
+        // enforces the whole-document-CAS safety limit of one request globally.
         await withTaskGroup(of: Void.self) { group in
-            var iterator = ids.makeIterator()
-            for _ in 0..<min(3, ids.count) { if let id = iterator.next() { group.addTask { await self.refresh(id) } } }
-            while await group.next() != nil { if let id = iterator.next() { group.addTask { await self.refresh(id) } } }
+            for id in refreshableInstances.map(\.id) { group.addTask { await self.refresh(id) } }
         }
     }
 
+    func quit() { NSApplication.shared.terminate(nil) }
+
     func setLaunchAtLogin(_ enabled: Bool) async {
-        guard let loginCoordinator else { return }
+        guard !shuttingDown, let loginCoordinator else { return }
         message = nil
         do { launchAtLogin = try await loginCoordinator.setEnabled(enabled); await load(); message = nil }
         catch { await load(); message = "Could not update launch at login" }
