@@ -1,0 +1,93 @@
+// !$*UTF8*$!
+{
+ archiveVersion = 1;
+ classes = {};
+ objectVersion = 77;
+ objects = {
+
+/* Begin PBXBuildFile section */
+ A101 = {isa = PBXBuildFile; fileRef = F101; };
+ A102 = {isa = PBXBuildFile; productRef = P101; };
+ A103 = {isa = PBXBuildFile; productRef = P102; };
+ A104 = {isa = PBXBuildFile; fileRef = F102; };
+ A105 = {isa = PBXBuildFile; productRef = P101; };
+ A106 = {isa = PBXBuildFile; productRef = P103; };
+ A107 = {isa = PBXBuildFile; fileRef = T102; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+/* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+ X101 = {isa = PBXContainerItemProxy; containerPortal = PROJ; proxyType = 1; remoteGlobalIDString = TARGETW; remoteInfo = QuotaMeterWidget; };
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+ C101 = {isa = PBXCopyFilesBuildPhase; buildActionMask = 2147483647; dstPath = ""; dstSubfolderSpec = 13; files = (A107, ); name = "Embed App Extensions"; runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXCopyFilesBuildPhase section */
+
+/* Begin PBXFileReference section */
+ F101 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaMeterApp.swift; sourceTree = "<group>"; };
+ F102 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuotaMeterWidget.swift; sourceTree = "<group>"; };
+ F201 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = App.entitlements; sourceTree = "<group>"; };
+ F202 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Widget.entitlements; sourceTree = "<group>"; };
+ F203 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = "Widget-Info.plist"; sourceTree = "<group>"; };
+ T101 = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuotaMeter.app; sourceTree = BUILT_PRODUCTS_DIR; };
+ T102 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = QuotaMeterWidget.appex; sourceTree = BUILT_PRODUCTS_DIR; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+ B102 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A102, A103, ); runOnlyForDeploymentPostprocessing = 0; };
+ B202 = {isa = PBXFrameworksBuildPhase; buildActionMask = 2147483647; files = (A105, A106, ); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+ GROOT = {isa = PBXGroup; children = (GAPP, GWIDGET, GCONFIG, GPRODUCTS, ); sourceTree = "<group>"; };
+ GAPP = {isa = PBXGroup; children = (F101, ); path = App; sourceTree = "<group>"; };
+ GWIDGET = {isa = PBXGroup; children = (F102, ); path = Widget; sourceTree = "<group>"; };
+ GCONFIG = {isa = PBXGroup; children = (F201, F202, F203, ); path = Config; sourceTree = "<group>"; };
+ GPRODUCTS = {isa = PBXGroup; children = (T101, T102, ); name = Products; sourceTree = "<group>"; };
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+ TARGETA = {isa = PBXNativeTarget; buildConfigurationList = CLTA; buildPhases = (B101, B102, C101, ); buildRules = (); dependencies = (D101, ); name = QuotaMeter; packageProductDependencies = (P101, P102, ); productName = QuotaMeter; productReference = T101; productType = "com.apple.product-type.application"; };
+ TARGETW = {isa = PBXNativeTarget; buildConfigurationList = CLTW; buildPhases = (B201, B202, ); buildRules = (); dependencies = (); name = QuotaMeterWidget; packageProductDependencies = (P101, P103, ); productName = QuotaMeterWidget; productReference = T102; productType = "com.apple.product-type.app-extension"; };
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+ PROJ = {isa = PBXProject; attributes = {BuildIndependentTargetsInParallel = 1; LastSwiftUpdateCheck = 2660; LastUpgradeCheck = 2660; TargetAttributes = {TARGETA = {CreatedOnToolsVersion = 26.6; }; TARGETW = {CreatedOnToolsVersion = 26.6; }; }; }; buildConfigurationList = CLPROJ; compatibilityVersion = "Xcode 16.0"; developmentRegion = en; hasScannedForEncodings = 0; knownRegions = (en, Base, ); mainGroup = GROOT; minimizedProjectReferenceProxies = 1; packageReferences = (PKG, ); preferredProjectObjectVersion = 77; productRefGroup = GPRODUCTS; projectDirPath = ""; projectRoot = ""; targets = (TARGETA, TARGETW, ); };
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+ B101 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A101, ); runOnlyForDeploymentPostprocessing = 0; };
+ B201 = {isa = PBXSourcesBuildPhase; buildActionMask = 2147483647; files = (A104, ); runOnlyForDeploymentPostprocessing = 0; };
+/* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+ D101 = {isa = PBXTargetDependency; target = TARGETW; targetProxy = X101; };
+/* End PBXTargetDependency section */
+
+/* Begin XCBuildConfiguration section */
+ CPD = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; SWIFT_VERSION = 6.0; }; name = Debug; };
+ CPR = {isa = XCBuildConfiguration; buildSettings = {CLANG_ENABLE_MODULES = YES; MACOSX_DEPLOYMENT_TARGET = 14.0; SDKROOT = macosx; SWIFT_VERSION = 6.0; }; name = Release; };
+ CAD = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_ENTITLEMENTS = Config/App.entitlements; CODE_SIGN_STYLE = Automatic; COMBINE_HIDPI_IMAGES = YES; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = QuotaMeter; INFOPLIST_KEY_LSUIElement = YES; MARKETING_VERSION = 0.1.0; PRODUCT_BUNDLE_IDENTIFIER = com.quotameter.app; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Debug; };
+ CAR = {isa = XCBuildConfiguration; buildSettings = {CODE_SIGN_ENTITLEMENTS = Config/App.entitlements; CODE_SIGN_STYLE = Automatic; COMBINE_HIDPI_IMAGES = YES; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = YES; GENERATE_INFOPLIST_FILE = YES; INFOPLIST_KEY_CFBundleDisplayName = QuotaMeter; INFOPLIST_KEY_LSUIElement = YES; MARKETING_VERSION = 0.1.0; PRODUCT_BUNDLE_IDENTIFIER = com.quotameter.app; PRODUCT_NAME = "$(TARGET_NAME)"; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Release; };
+ CWD = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; CODE_SIGN_ENTITLEMENTS = Config/Widget.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = YES; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = "Config/Widget-Info.plist"; MARKETING_VERSION = 0.1.0; PRODUCT_BUNDLE_IDENTIFIER = com.quotameter.app.widget; PRODUCT_NAME = "$(TARGET_NAME)"; SKIP_INSTALL = YES; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Debug; };
+ CWR = {isa = XCBuildConfiguration; buildSettings = {APPLICATION_EXTENSION_API_ONLY = YES; CODE_SIGN_ENTITLEMENTS = Config/Widget.entitlements; CODE_SIGN_STYLE = Automatic; CURRENT_PROJECT_VERSION = 1; ENABLE_APP_SANDBOX = YES; GENERATE_INFOPLIST_FILE = NO; INFOPLIST_FILE = "Config/Widget-Info.plist"; MARKETING_VERSION = 0.1.0; PRODUCT_BUNDLE_IDENTIFIER = com.quotameter.app.widget; PRODUCT_NAME = "$(TARGET_NAME)"; SKIP_INSTALL = YES; SWIFT_EMIT_LOC_STRINGS = YES; }; name = Release; };
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+ CLPROJ = {isa = XCConfigurationList; buildConfigurations = (CPD, CPR, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ CLTA = {isa = XCConfigurationList; buildConfigurations = (CAD, CAR, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+ CLTW = {isa = XCConfigurationList; buildConfigurations = (CWD, CWR, ); defaultConfigurationIsVisible = 0; defaultConfigurationName = Release; };
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+ PKG = {isa = XCLocalSwiftPackageReference; relativePath = .; };
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+ P101 = {isa = XCSwiftPackageProductDependency; package = PKG; productName = QuotaMeterDomain; };
+ P102 = {isa = XCSwiftPackageProductDependency; package = PKG; productName = QuotaMeterAppCore; };
+ P103 = {isa = XCSwiftPackageProductDependency; package = PKG; productName = QuotaMeterWidgetCore; };
+/* End XCSwiftPackageProductDependency section */
+ };
+ rootObject = PROJ;
+}
