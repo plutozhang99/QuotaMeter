@@ -1,0 +1,35 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" width="2048" height="2048" viewBox="0 0 2048 2048" fill="none">
+  <title>QuotaMeter logo</title>
+  <desc>An abstract Q-shaped quota meter with a circular progress arc, four recessed scale marks, and an integrated indicator tail.</desc>
+  <defs>
+    <linearGradient id="quotaGradient" x1="310" y1="290" x2="1735" y2="1735" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#6657E8"/>
+      <stop offset="0.5" stop-color="#316FDF"/>
+      <stop offset="1" stop-color="#00A6C7"/>
+    </linearGradient>
+    <mask id="meterCuts" maskUnits="userSpaceOnUse" x="0" y="0" width="2048" height="2048">
+      <rect width="2048" height="2048" fill="white"/>
+      <path d="M570 910H415" stroke="black" stroke-width="70" stroke-linecap="round"/>
+      <path d="M616.891 735L482.657 657.5" stroke="black" stroke-width="70" stroke-linecap="round"/>
+      <path d="M745 606.891L667.5 472.657" stroke="black" stroke-width="70" stroke-linecap="round"/>
+      <path d="M920 560V405" stroke="black" stroke-width="70" stroke-linecap="round"/>
+    </mask>
+  </defs>
+
+  <g shape-rendering="geometricPrecision">
+    <path
+      d="M1074.508 1385.528 A500 500 0 1 1 1395.528 1064.508"
+      stroke="url(#quotaGradient)"
+      stroke-width="250"
+      stroke-linecap="round"
+      mask="url(#meterCuts)"
+    />
+    <path
+      d="M920 910L1640 1630"
+      stroke="url(#quotaGradient)"
+      stroke-width="210"
+      stroke-linecap="round"
+    />
+  </g>
+</svg>
