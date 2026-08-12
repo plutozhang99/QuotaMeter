@@ -327,10 +327,12 @@ func storeNeverOverwritesMalformedOrFutureData(original: Data) async throws {
     let recentOrphan = directory.appendingPathComponent(".settings.just-crashed.tmp")
     let unrelated = directory.appendingPathComponent("unrelated.tmp")
     let symlink = directory.appendingPathComponent(".settings.link.tmp")
+    let danglingSymlink = directory.appendingPathComponent(".settings.dangling-link.tmp")
     let ownedNamedDirectory = directory.appendingPathComponent(".settings.directory.tmp", isDirectory: true)
     try Data("partial".utf8).write(to: recentOrphan)
     try Data("keep".utf8).write(to: unrelated)
     try FileManager.default.createSymbolicLink(at: symlink, withDestinationURL: unrelated)
+    try FileManager.default.createSymbolicLink(at: danglingSymlink, withDestinationURL: directory.appendingPathComponent("missing"))
     try FileManager.default.createDirectory(at: ownedNamedDirectory, withIntermediateDirectories: false)
 
     let relaunchedStore = AtomicSettingsStore(fileURL: settingsURL)
@@ -339,6 +341,7 @@ func storeNeverOverwritesMalformedOrFutureData(original: Data) async throws {
     #expect(FileManager.default.fileExists(atPath: unrelated.path))
     #expect(FileManager.default.fileExists(atPath: ownedNamedDirectory.path))
     #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: symlink.path)) != nil)
+    #expect((try? FileManager.default.destinationOfSymbolicLink(atPath: danglingSymlink.path)) != nil)
     #expect(try Data(contentsOf: settingsURL) == settingsData)
 }
 

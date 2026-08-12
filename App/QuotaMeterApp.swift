@@ -226,6 +226,7 @@ private struct SettingsView: View {
                 get: { model.launchAtLogin },
                 set: { value in Task { await model.setLaunchAtLogin(value) } }
             ))
+            .disabled(!model.settingsReady)
             Text("API keys are stored as plaintext in the local App Group settings.json file. They are never displayed here after saving.")
                 .font(.caption).foregroundStyle(.orange)
                 .accessibilityLabel("Warning: API keys are stored as plaintext in the local settings file")
@@ -246,7 +247,11 @@ private struct SettingsView: View {
     @ViewBuilder private var notificationSettings: some View {
         VStack(alignment: .leading, spacing: 6) {
             Text("Threshold Notifications").font(.headline)
-            if !model.settingsLoaded {
+            if let loadError = model.loadError {
+                Label(loadError, systemImage: "exclamationmark.triangle")
+                    .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if !model.settingsLoaded {
                 ProgressView("Loading notification preferences…").controlSize(.small)
             } else {
                 Toggle("Send threshold notifications", isOn: Binding(
@@ -681,6 +686,7 @@ final class AppModel {
     var notificationMessage: String?
     private var shuttingDown = false
 
+    private let initializationError: StorageError?
     private let store: AtomicSettingsStore?
     private let manager: ProviderInstanceManager?
     private let coordinator: RefreshCoordinator?
@@ -690,6 +696,7 @@ final class AppModel {
     private var lifecycleObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
     var instances: [ProviderInstance] { document.instances }
+    var settingsReady: Bool { settingsLoaded && !isLoading && loadError == nil }
     var refreshableInstances: [ProviderInstance] { instances.filter { refreshAvailability(for: $0).canRefresh } }
     var widgetIDs: Set<UUID> { Set(document.widget.selectedInstanceIDs) }
 
@@ -700,9 +707,15 @@ final class AppModel {
     init() {
         let notifications = MacAlertNotificationClient()
         self.notifications = notifications
-        guard let url = try? SettingsLocation.appGroupURL() else {
-            store = nil; manager = nil; coordinator = nil; refreshLifecycle = nil; loginCoordinator = nil; return
+        let url: URL
+        do {
+            url = try SettingsLocation.appGroupURL()
+        } catch {
+            initializationError = error as? StorageError ?? .appGroupUnavailable
+            store = nil; manager = nil; coordinator = nil; refreshLifecycle = nil; loginCoordinator = nil
+            return
         }
+        initializationError = nil
         let store = AtomicSettingsStore(fileURL: url)
         let registry = AdapterRegistry()
         let client = URLSessionHTTPClient()
@@ -756,12 +769,19 @@ final class AppModel {
 
     func load() async {
         guard !shuttingDown, !isLoading else { return }
-        guard let manager else { loadError = "Shared settings container is unavailable."; return }
+        guard let manager else {
+            let error = initializationError ?? .appGroupUnavailable
+            loadError = SettingsStorageDiagnostics.message(for: error, operation: .load)
+            message = loadError
+            settingsLoaded = false
+            return
+        }
         isLoading = true; message = nil; defer { isLoading = false }
         do {
             // Reconciliation can commit a new revision, so the returned document
             // is read afterward and is safe for subsequent CAS edits.
-            if let loginCoordinator, let reconciled = try? await loginCoordinator.reconcileAndLoad() {
+            if let loginCoordinator {
+                let reconciled = try await loginCoordinator.reconcileAndLoad()
                 document = reconciled.document
                 launchAtLogin = reconciled.enabled
             } else {
@@ -770,7 +790,11 @@ final class AppModel {
             }
             loadError = nil
             settingsLoaded = true
-        } catch { loadError = Self.safeMessage(error) }
+        } catch {
+            loadError = Self.safeMessage(error, operation: .load)
+            message = loadError
+            settingsLoaded = false
+        }
     }
 
     func save(_ input: ProviderInstanceInput) async throws {
@@ -834,10 +858,20 @@ final class AppModel {
     func quit() { NSApplication.shared.terminate(nil) }
 
     func setLaunchAtLogin(_ enabled: Bool) async {
-        guard !shuttingDown, let loginCoordinator else { return }
+        guard !shuttingDown, settingsReady, let loginCoordinator else { return }
         message = nil
-        do { launchAtLogin = try await loginCoordinator.setEnabled(enabled); await load(); message = nil }
-        catch { await load(); message = "Could not update launch at login" }
+        do {
+            launchAtLogin = try await loginCoordinator.setEnabled(enabled)
+            await load()
+            message = nil
+        } catch let error as StorageError {
+            let operationMessage = Self.safeMessage(error, operation: .save)
+            await load()
+            message = operationMessage
+        } catch {
+            await load()
+            message = "Could not update launch at login"
+        }
     }
 
     func refreshNotificationAuthorization() async {
@@ -956,10 +990,11 @@ final class AppModel {
         return .init(text: "Fresh · updated \(snapshot.capturedAt.formatted(.relative(presentation: .named)))", symbol: "checkmark.circle")
     }
 
-    static func safeMessage(_ error: Error) -> String {
+    static func safeMessage(_ error: Error, operation: SettingsStorageOperation = .save) -> String {
         if let error = error as? ProviderInstanceManagerError { return error.description }
-        if case StorageError.revisionConflict = error { return "Settings changed elsewhere. Reloaded the latest version; review and save again." }
-        if error is StorageError { return "Could not save settings." }
+        if let error = error as? StorageError {
+            return SettingsStorageDiagnostics.message(for: error, operation: operation)
+        }
         return "The operation could not be completed."
     }
 

@@ -16,9 +16,23 @@ public enum SettingsLocation {
     }
 }
 
+public enum SettingsCleanupStage: Equatable, Sendable {
+    case directoryScan
+    case candidateMetadata
+    case candidateRemoval
+}
+
 public enum StorageError: Error, Equatable, Sendable, CustomStringConvertible {
     case appGroupUnavailable, invalidDocument, revisionConflict(expected: UInt64, actual: UInt64), revisionOverflow
-    case io(operation: String, code: Int32), postRenameDurability(operation: String, code: Int32), cleanupFailed, injectedFailure
+    case io(operation: String, code: Int32), postRenameDurability(operation: String, code: Int32)
+    case cleanupFailed(stage: SettingsCleanupStage, code: Int32), injectedFailure
+
+    /// Source-compatible spelling for clients compiled against the former
+    /// detail-free case. New code should preserve the observed stage and errno.
+    @available(*, deprecated, message: "Use cleanupFailed(stage:code:) to preserve cleanup diagnostics")
+    public static var cleanupFailed: StorageError {
+        .cleanupFailed(stage: .directoryScan, code: EIO)
+    }
 
     public var description: String {
         switch self {
@@ -28,8 +42,70 @@ public enum StorageError: Error, Equatable, Sendable, CustomStringConvertible {
         case .revisionOverflow: "Settings revision exhausted"
         case let .io(operation, code): "Settings I/O failed during \(operation) (errno \(code))"
         case let .postRenameDurability(operation, code): "Settings were renamed but directory durability is uncertain during \(operation) (errno \(code))"
-        case .cleanupFailed: "Owned temporary-file cleanup failed"
+        case let .cleanupFailed(stage, code): "Owned temporary-file cleanup failed during \(Self.cleanupStageDescription(stage)) (errno \(code))"
         case .injectedFailure: "Atomic commit interrupted"
+        }
+    }
+
+    private static func cleanupStageDescription(_ stage: SettingsCleanupStage) -> String {
+        switch stage {
+        case .directoryScan: "directory scan"
+        case .candidateMetadata: "candidate metadata inspection"
+        case .candidateRemoval: "candidate removal"
+        }
+    }
+}
+
+public enum SettingsStorageOperation: Sendable {
+    case load, save
+}
+
+/// Produces actionable settings-storage messages without including file paths,
+/// document contents, credentials, or untrusted operation strings.
+public enum SettingsStorageDiagnostics {
+    public static func message(for error: StorageError, operation: SettingsStorageOperation) -> String {
+        let action: String = switch operation { case .load: "load"; case .save: "save" }
+        switch error {
+        case .appGroupUnavailable:
+            return "Could not \(action) settings because the shared container is unavailable. Reopen QuotaMeter; if this continues, reinstall the app."
+        case .invalidDocument:
+            return "Could not \(action) settings because the settings file is corrupt or unsupported. Restore it from a backup, or remove it to start over."
+        case .revisionConflict:
+            return "Settings changed elsewhere. The latest version was loaded; review it and try saving again."
+        case .revisionOverflow:
+            return "Could not save settings because the revision limit was reached. Replace the settings file to start a new revision history."
+        case let .io(rawOperation, code):
+            return "Could not \(action) settings: \(safeOperation(rawOperation)) failed (errno \(code)). Check disk space and file permissions, then retry."
+        case let .postRenameDurability(rawOperation, code):
+            return "Settings may have been saved, but \(safeOperation(rawOperation)) failed (errno \(code)). Reload settings before retrying."
+        case let .cleanupFailed(stage, code):
+            return "Could not \(action) settings: temporary-file \(safeCleanupStage(stage)) failed (errno \(code)). Check disk access and file permissions, then retry."
+        case .injectedFailure:
+            return "Could not save settings because the atomic write was interrupted. Reload settings, then retry."
+        }
+    }
+
+    private static func safeCleanupStage(_ stage: SettingsCleanupStage) -> String {
+        switch stage {
+        case .directoryScan: "directory scan"
+        case .candidateMetadata: "metadata inspection"
+        case .candidateRemoval: "removal"
+        }
+    }
+
+    private static func safeOperation(_ operation: String) -> String {
+        switch operation {
+        case "read-settings": "reading the settings file"
+        case "create-directory": "creating the settings directory"
+        case "open-temp": "opening a temporary file"
+        case "write-temp": "writing a temporary file"
+        case "sync-temp": "syncing a temporary file"
+        case "close-temp": "closing a temporary file"
+        case "rename": "replacing the settings file"
+        case "open-directory": "opening the settings directory"
+        case "sync-directory": "syncing the settings directory"
+        case "close-directory": "closing the settings directory"
+        default: "a settings file operation"
         }
     }
 }
@@ -119,7 +195,10 @@ public actor AtomicSettingsStore {
 
     private func readUnlocked() throws -> SettingsDocument {
         guard FileManager.default.fileExists(atPath: fileURL.path) else { return SettingsDocument(revision: 0) }
-        do { return try migrator.decode(Data(contentsOf: fileURL, options: .mappedIfSafe)) }
+        let data: Data
+        do { data = try Data(contentsOf: fileURL, options: .mappedIfSafe) }
+        catch { throw StorageError.io(operation: "read-settings", code: Self.posixCode(for: error)) }
+        do { return try migrator.decode(data) }
         catch { throw StorageError.invalidDocument }
     }
 
@@ -141,7 +220,11 @@ public actor AtomicSettingsStore {
 
     private func atomicCommit(_ data: Data) throws {
         let directory = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        do {
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        } catch {
+            throw StorageError.io(operation: "create-directory", code: Self.posixCode(for: error))
+        }
         try sweepOwnedTemporaries(in: directory, olderThan: staleTemporaryAge)
         let name = ProductConstants.ownedTemporaryPrefix + UUID().uuidString + ProductConstants.ownedTemporarySuffix
         let temporary = directory.appendingPathComponent(name)
@@ -172,31 +255,61 @@ public actor AtomicSettingsStore {
 
     private func sweepOwnedTemporaries(in directory: URL, olderThan age: TimeInterval?) throws {
         let manager = FileManager.default
-        let keys: Set<URLResourceKey> = [.isRegularFileKey, .contentModificationDateKey]
         let files: [URL]
-        do { files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: Array(keys), options: []) }
-        catch { throw StorageError.cleanupFailed }
+        // Do not prefetch resource keys here: a per-candidate metadata failure
+        // must not be collapsed into the directory-scan stage.
+        do { files = try manager.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil, options: []) }
+        catch { throw StorageError.cleanupFailed(stage: .directoryScan, code: Self.posixCode(for: error)) }
         let cutoff = age.map { Date().addingTimeInterval(-max(0, $0)) }
         for candidate in files {
             let name = candidate.lastPathComponent
             guard name.hasPrefix(ProductConstants.ownedTemporaryPrefix), name.hasSuffix(ProductConstants.ownedTemporarySuffix) else { continue }
-            do {
-                let values = try candidate.resourceValues(forKeys: keys)
-                guard values.isRegularFile == true, isRegularFileWithoutFollowingSymlinks(candidate) else { continue }
-                if let cutoff {
-                    guard let modified = values.contentModificationDate, modified <= cutoff else { continue }
-                }
-                try manager.removeItem(at: candidate)
-            } catch { throw StorageError.cleanupFailed }
+            guard try isRegularFileWithoutFollowingSymlinks(candidate) else { continue }
+            if let cutoff {
+                let values: URLResourceValues
+                do { values = try candidate.resourceValues(forKeys: [.contentModificationDateKey]) }
+                catch { throw StorageError.cleanupFailed(stage: .candidateMetadata, code: Self.posixCode(for: error)) }
+                guard let modified = values.contentModificationDate, modified <= cutoff else { continue }
+            }
+            do { try manager.removeItem(at: candidate) }
+            catch { throw StorageError.cleanupFailed(stage: .candidateRemoval, code: Self.posixCode(for: error)) }
         }
     }
 
-    private func isRegularFileWithoutFollowingSymlinks(_ url: URL) -> Bool {
+    private func isRegularFileWithoutFollowingSymlinks(_ url: URL) throws -> Bool {
         var information = stat()
-        return url.withUnsafeFileSystemRepresentation { path in
-            guard let path, lstat(path, &information) == 0 else { return false }
-            return (information.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
+        let result = url.withUnsafeFileSystemRepresentation { path -> Int32 in
+            guard let path else { return -1 }
+            return lstat(path, &information)
         }
+        guard result == 0 else {
+            let code = errno
+            throw StorageError.cleanupFailed(stage: .candidateMetadata, code: code == 0 ? EIO : code)
+        }
+        return (information.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG)
+    }
+
+    private static func posixCode(for error: Error) -> Int32 {
+        posixCodeIfPresent(for: error, visited: []) ?? EIO
+    }
+
+    private static func posixCodeIfPresent(for error: Error, visited: Set<ObjectIdentifier>) -> Int32? {
+        let nsError = error as NSError
+        let identifier = ObjectIdentifier(nsError)
+        guard !visited.contains(identifier) else { return nil }
+        var visited = visited
+        visited.insert(identifier)
+        if nsError.domain == NSPOSIXErrorDomain { return Int32(clamping: nsError.code) }
+        if let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? Error,
+           let code = posixCodeIfPresent(for: underlying, visited: visited) {
+            return code
+        }
+        if let underlyingErrors = nsError.userInfo["NSMultipleUnderlyingErrors"] as? [Error] {
+            for underlying in underlyingErrors {
+                if let code = posixCodeIfPresent(for: underlying, visited: visited) { return code }
+            }
+        }
+        return nil
     }
 
     public static func syncDirectory(_ directory: URL) throws {
