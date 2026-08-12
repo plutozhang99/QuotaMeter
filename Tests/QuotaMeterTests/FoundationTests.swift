@@ -4,6 +4,25 @@ import Testing
 @testable import QuotaMeterAppCore
 @testable import QuotaMeterWidgetCore
 
+private struct DateFixture: Codable { var date: Date }
+
+private func encodedTimestamp(_ date: Date) throws -> String {
+    let data = try DocumentCodec.encoder().encode(DateFixture(date: date))
+    let object = try #require(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    return try #require(object["date"] as? String)
+}
+
+private func decodedTimestamp(_ value: String) throws -> Date {
+    let data = try JSONSerialization.data(withJSONObject: ["date": value])
+    return try DocumentCodec.decoder().decode(DateFixture.self, from: data).date
+}
+
+private func expectExactDateRoundTrip(_ source: Date, sourceLocation: SourceLocation = #_sourceLocation) throws {
+    let decoded = try decodedTimestamp(encodedTimestamp(source))
+    #expect(decoded.timeIntervalSinceReferenceDate.bitPattern == source.timeIntervalSinceReferenceDate.bitPattern,
+        sourceLocation: sourceLocation)
+}
+
 private func sampleDocument() -> SettingsDocument {
     let id = UUID(uuidString: "AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")!
     return SettingsDocument(
@@ -23,6 +42,142 @@ private func sampleDocument() -> SettingsDocument {
     #expect(json.contains("Z\""))
     let decoded = try SequentialDocumentMigrator().decode(data)
     #expect(decoded == source)
+}
+
+@Test func exactRFC3339CodecCanonicalAndLegacyCompatibility() throws {
+    #expect(try encodedTimestamp(Date(timeIntervalSinceReferenceDate: 0)) == "2001-01-01T00:00:00.000Z")
+    #expect(try encodedTimestamp(Date(timeIntervalSinceReferenceDate: 0.125)) == "2001-01-01T00:00:00.125Z")
+    #expect(try decodedTimestamp("2001-01-01T00:00:00Z").timeIntervalSinceReferenceDate == 0)
+    #expect(try decodedTimestamp("2001-01-01T00:00:00.125Z").timeIntervalSinceReferenceDate == 0.125)
+    #expect(try decodedTimestamp("2001-01-01T01:30:00+01:30").timeIntervalSinceReferenceDate == 0)
+    #expect(try decodedTimestamp("2000-12-31T22:30:00-0130").timeIntervalSinceReferenceDate == 0)
+    #expect(try decodedTimestamp("2001-01-01T00:00:00.125000000000000000Z").timeIntervalSinceReferenceDate == 0.125)
+}
+
+@Test func exactRFC3339CodecPreservesAdjacentAndBoundaryDoubles() throws {
+    let currentEra = Date().timeIntervalSinceReferenceDate
+    let values: [Double] = [
+        0, Double.leastNonzeroMagnitude, -Double.leastNonzeroMagnitude,
+        1.nextDown, 1, 1.nextUp, (-1.0).nextDown, -1, (-1.0).nextUp,
+        currentEra.nextDown, currentEra, currentEra.nextUp,
+        -63_113_904_000, (-63_113_904_000.0).nextUp,
+        252_423_993_600.0.nextDown,
+    ]
+    for value in values {
+        let date = Date(timeIntervalSinceReferenceDate: value)
+        do { try expectExactDateRoundTrip(date) }
+        catch {
+            let timestamp = (try? encodedTimestamp(date)) ?? "encoding failed"
+            Issue.record("Failed \(value): \(timestamp)")
+            throw error
+        }
+    }
+    #expect(try encodedTimestamp(Date(timeIntervalSinceReferenceDate: -63_113_904_000)) == "0001-01-01T00:00:00.000Z")
+    let maximumTimestamp = try encodedTimestamp(Date(timeIntervalSinceReferenceDate: 252_423_993_600.0.nextDown))
+    #expect(maximumTimestamp.hasPrefix("9999-12-31T23:59:"))
+    #expect(try decodedTimestamp(maximumTimestamp).timeIntervalSinceReferenceDate.bitPattern
+        == 252_423_993_600.0.nextDown.bitPattern)
+}
+
+@Test func exactRFC3339CodecRejectsInvalidInputAndUnsupportedDates() throws {
+    let invalid = [
+        "0000-01-01T00:00:00Z", "10000-01-01T00:00:00Z", "2023-02-29T00:00:00Z",
+        "2024-02-30T00:00:00Z", "2024-01-01T24:00:00Z", "2024-01-01T00:60:00Z",
+        "2024-01-01T00:00:60Z", "2024-01-01T00:00:00.Z", "2024-01-01T00:00:00",
+        "2024-01-01t00:00:00z", "2024-01-01T00:00:00Zjunk", "2024-01-01T00:00:00+24:00",
+        "2024-01-01T00:00:00+00:60", "0001-01-01T00:00:00+00:01",
+        "9999-12-31T23:59:59-00:01",
+    ]
+    for value in invalid {
+        #expect(throws: (any Error).self) { try decodedTimestamp(value) }
+    }
+    for value in [Double.nan, Double.infinity, -Double.infinity,
+                  (-63_113_904_000.0).nextDown, 252_423_993_600] {
+        #expect(throws: EncodingError.self) {
+            try DocumentCodec.encoder().encode(DateFixture(date: Date(timeIntervalSinceReferenceDate: value)))
+        }
+    }
+}
+
+@Test func exactRFC3339CodecLowerTransitionIsBijectiveAndMonotonic() throws {
+    let minimum = -63_113_904_000.0
+    #expect(throws: EncodingError.self) {
+        try DocumentCodec.encoder().encode(DateFixture(date: Date(timeIntervalSinceReferenceDate: minimum.nextDown)))
+    }
+    try expectExactDateRoundTrip(Date(timeIntervalSinceReferenceDate: minimum))
+    try expectExactDateRoundTrip(Date(timeIntervalSinceReferenceDate: minimum.nextUp))
+
+    let timestamps = try (0..<4).map {
+        try encodedTimestamp(Date(timeIntervalSinceReferenceDate: minimum + Double($0 * 86_400)))
+    }
+    #expect(timestamps == [
+        "0001-01-01T00:00:00.000Z", "0001-01-02T00:00:00.000Z",
+        "0001-01-03T00:00:00.000Z", "0001-01-04T00:00:00.000Z",
+    ])
+    #expect(Set(timestamps).count == timestamps.count)
+    #expect(timestamps == timestamps.sorted())
+}
+
+@Test func exactRFC3339CodecBoundsFractionLength() throws {
+    let accepted = "2001-01-01T00:00:00." + String(repeating: "0", count: 1_024) + "Z"
+    let rejected = "2001-01-01T00:00:00." + String(repeating: "0", count: 1_025) + "Z"
+    #expect(try decodedTimestamp(accepted).timeIntervalSinceReferenceDate == 0)
+    #expect(throws: (any Error).self) { try decodedTimestamp(rejected) }
+
+    let longestEncoderFraction = try encodedTimestamp(Date(timeIntervalSinceReferenceDate: Double.leastNonzeroMagnitude))
+        .split(separator: ".")[1].dropLast().count
+    #expect(longestEncoderFraction <= 324)
+    #expect(longestEncoderFraction <= 1_024)
+}
+
+@Test func exactRFC3339CodecDeterministicRandomizedBitRoundTrips() throws {
+    var state: UInt64 = 0xD1B5_4A32_D192_ED03
+    var checked = 0
+    while checked < 2_000 {
+        state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+        let value = Double(bitPattern: state)
+        guard value.isFinite, value >= -63_113_904_000, value < 252_423_993_600 else { continue }
+        let date = Date(timeIntervalSinceReferenceDate: value)
+        let first = try encodedTimestamp(date)
+        #expect(try encodedTimestamp(date) == first)
+        do { try expectExactDateRoundTrip(date) }
+        catch { Issue.record("Failed random \(value): \(first)"); throw error }
+        checked += 1
+    }
+}
+
+@Test func subMillisecondAlertResetChronologySurvivesStoreRoundTrip() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = directory.appendingPathComponent(ProductConstants.settingsFileName)
+    let observed = Date(timeIntervalSinceReferenceDate: 800_000_000)
+    let reset = Date(timeIntervalSinceReferenceDate: observed.timeIntervalSinceReferenceDate.nextUp)
+    let rule = AlertRule(metricID: "balance", comparator: .atOrBelow,
+        threshold: .count(decimal: try ExactDecimal("10"), unit: "credits"))
+    let episode = AlertEpisode(id: UUID(), ruleID: rule.id, startedAt: observed, lastObservedAt: observed,
+        observedResetAt: reset, latestValue: .count(decimal: "5", unit: "credits"),
+        delivery: .claimed(at: observed))
+    let document = SettingsDocument(instances: [.init(providerID: "fixture", displayName: "Fixture",
+        latestSnapshot: .init(capturedAt: observed, metrics: [
+            .init(id: "balance", label: "Balance", value: .count(decimal: "5", unit: "credits"), resetsAt: reset)
+        ]), alertRule: rule, latestAlertEpisode: episode)])
+
+    let store = AtomicSettingsStore(fileURL: url)
+    _ = try await store.replace(with: document)
+    let persistedData = try Data(contentsOf: url)
+    let persistedObject = try #require(JSONSerialization.jsonObject(with: persistedData) as? [String: Any])
+    let persistedInstances = try #require(persistedObject["instances"] as? [[String: Any]])
+    let persistedEpisode = try #require(persistedInstances.first?["latestAlertEpisode"] as? [String: Any])
+    let persistedObserved = try #require(persistedEpisode["lastObservedAt"] as? String)
+    let persistedReset = try #require(persistedEpisode["observedResetAt"] as? String)
+    #expect(persistedObserved != persistedReset)
+    #expect(persistedObserved.hasSuffix("Z") && persistedReset.hasSuffix("Z"))
+
+    let reloaded = try await store.read()
+    let reloadedEpisode = try #require(reloaded.instances.first?.latestAlertEpisode)
+    let reloadedReset = try #require(reloadedEpisode.observedResetAt)
+    #expect(reloadedReset > reloadedEpisode.lastObservedAt)
+    _ = try reloaded.validated()
 }
 
 @Test func futureVersionIsRefused() throws {
