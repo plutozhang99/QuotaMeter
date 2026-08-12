@@ -780,7 +780,7 @@ final class AppModel {
         do {
             document = try await manager.save(input, expectedRevision: document.revision)
             message = nil
-            relevantCommit()
+            await relevantCommit()
         } catch let error as StorageError {
             if case .revisionConflict = error, let latest = try? await manager.load() { document = latest }
             throw error
@@ -790,14 +790,14 @@ final class AppModel {
     func delete(_ id: UUID) async {
         guard !shuttingDown, let manager else { return }
         message = nil
-        do { document = try await manager.delete(id: id, expectedRevision: document.revision); message = nil; relevantCommit() }
+        do { document = try await manager.delete(id: id, expectedRevision: document.revision); message = nil; await relevantCommit() }
         catch { let operationMessage = Self.safeMessage(error); await load(); message = operationMessage }
     }
 
     func setWidget(_ id: UUID, selected: Bool) async {
         guard !shuttingDown, let manager else { return }
         message = nil
-        do { document = try await manager.setWidgetSelection(id: id, selected: selected, expectedRevision: document.revision); message = nil; relevantCommit() }
+        do { document = try await manager.setWidgetSelection(id: id, selected: selected, expectedRevision: document.revision); message = nil; await relevantCommit() }
         catch { let operationMessage = Self.safeMessage(error); await load(); message = operationMessage }
     }
 
@@ -865,7 +865,7 @@ final class AppModel {
         message = nil
         do {
             document = try await manager.setNotificationsEnabled(enabled, expectedRevision: document.revision)
-            relevantCommit()
+            await relevantCommit()
         } catch {
             let operationMessage = Self.safeMessage(error)
             await load()
@@ -878,7 +878,7 @@ final class AppModel {
         guard let manager else { throw StorageError.appGroupUnavailable }
         do {
             document = try await manager.setAlertRule(instanceID: instanceID, rule: rule, expectedRevision: expectedRevision)
-            relevantCommit()
+            await relevantCommit()
         } catch let error as StorageError {
             if case .revisionConflict = error, let latest = try? await manager.load() { document = latest }
             throw error
@@ -965,9 +965,12 @@ final class AppModel {
 
     private func reloadAfterRefresh() async {
         if let manager, let latest = try? await manager.load() { document = latest }
-        relevantCommit()
+        await relevantCommit()
     }
-    private func relevantCommit() { WidgetCenter.shared.reloadTimelines(ofKind: "QuotaMeterWidget") }
+    private func relevantCommit() async {
+        WidgetCenter.shared.reloadTimelines(ofKind: "QuotaMeterWidget")
+        await refreshLifecycle?.reschedule()
+    }
 }
 
 private extension MetricValue {

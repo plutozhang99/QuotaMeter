@@ -53,6 +53,42 @@ private actor TestSleeper {
     func resume() { permits += 1 }
 }
 
+private enum SchedulerSleepError: Error { case injected }
+
+private actor FailingOnceSleeper {
+    private var calls = 0
+    private var permits = 0
+    func sleep(until: Date) async throws {
+        calls += 1
+        if calls == 1 { throw SchedulerSleepError.injected }
+        while permits == 0 { try Task.checkCancellation(); await Task.yield() }
+        permits -= 1
+    }
+    func waitForCall(_ count: Int) async { while calls < count { await Task.yield() } }
+    func resume() { permits += 1 }
+}
+
+private actor AlwaysFailingSleeper {
+    private(set) var calls = 0
+    func sleep(until: Date) async throws {
+        calls += 1
+        throw SchedulerSleepError.injected
+    }
+    func waitForCall(_ count: Int) async { while calls < count { await Task.yield() } }
+}
+
+private actor RecoverySleeper {
+    private var calls = 0
+    private var permits = 0
+    func sleep() async {
+        calls += 1
+        while permits == 0, !Task.isCancelled { await Task.yield() }
+        if permits > 0 { permits -= 1 }
+    }
+    func waitForCall(_ count: Int) async { while calls < count { await Task.yield() } }
+    func resume() { permits += 1 }
+}
+
 private actor CompletionRecorder {
     private(set) var ids: [UUID] = []
     func record(_ id: UUID) { ids.append(id) }
@@ -238,6 +274,191 @@ private func scheduledInstance(id: UUID = UUID(), schedule: RefreshSchedule? = n
         #expect(await client.requests == 1)
         #expect(await completion.ids == [id])
         await scheduler.stop()
+    }
+
+    @Test func persistedEarlierDeadlineInterruptsSleepingTimer() async throws {
+        let now = Date(timeIntervalSince1970: 32_000)
+        let clock = TestWallClock(now), sleeper = TestSleeper(), completion = CompletionRecorder()
+        let id = UUID()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(id: id, schedule: .init(nextAutomaticRefreshAt: now.addingTimeInterval(600))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { clock.now() }, sleepUntil: { try await sleeper.sleep(until: $0) }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing,
+            completionHandler: { id in await completion.record(id) })
+        await scheduler.start()
+        await sleeper.waitForCall(1)
+        _ = try await store.update { document in
+            document.instances[0].refreshSchedule = .init(nextAutomaticRefreshAt: now)
+        }
+        await scheduler.reschedule()
+        await completion.waitForCount(1)
+        #expect(await client.requests == 1)
+        #expect(await completion.ids == [id])
+        await scheduler.stop()
+    }
+
+    @Test func lifecycleLatchesRescheduleAfterSchedulerStartBeforeRunning() async throws {
+        let now = Date(timeIntervalSince1970: 32_500)
+        let clock = TestWallClock(now), sleeper = TestSleeper(), checkpoint = UncancellableGate()
+        let completion = CompletionRecorder(), id = UUID()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(id: id, schedule: .init(nextAutomaticRefreshAt: now.addingTimeInterval(600))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { clock.now() }, sleepUntil: { try await sleeper.sleep(until: $0) }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing)
+        let lifecycle = AutomaticRefreshApplicationLifecycle(scheduler: scheduler,
+            postStartCheckpoint: { await checkpoint.wait() })
+        let launching = Task {
+            await lifecycle.launch(completionHandler: { id in await completion.record(id) })
+        }
+        await checkpoint.waitUntilEntered()
+        await sleeper.waitForCall(1)
+        _ = try await store.update { document in
+            document.instances[0].refreshSchedule = .init(nextAutomaticRefreshAt: now)
+        }
+        await lifecycle.reschedule()
+        #expect(await client.requests == 0)
+        await checkpoint.release()
+        await launching.value
+        await completion.waitForCount(1)
+        #expect(await client.requests == 1)
+        #expect(await completion.ids == [id])
+        await lifecycle.shutdown()
+    }
+
+    @Test func transientStoreReadFailureRetriesOnInjectedDeadline() async throws {
+        let initial = Date(timeIntervalSince1970: 32_750)
+        let clock = TestWallClock(initial), sleeper = TestSleeper(), completion = CompletionRecorder()
+        let id = UUID()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(id: id, schedule: .init(nextAutomaticRefreshAt: initial.addingTimeInterval(10))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let fileURL = directory.appendingPathComponent(ProductConstants.settingsFileName)
+        let originalData = try Data(contentsOf: fileURL)
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { clock.now() }, sleepUntil: { try await sleeper.sleep(until: $0) }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing,
+            completionHandler: { id in await completion.record(id) })
+        await scheduler.start()
+        await sleeper.waitForCall(1)
+        try Data("{".utf8).write(to: fileURL, options: .atomic)
+        clock.advance(by: 10)
+        await sleeper.resume()
+        await sleeper.waitForCall(2)
+        #expect(await scheduler.lifecycleState() == .running)
+        #expect(await client.requests == 0)
+        try originalData.write(to: fileURL, options: .atomic)
+        clock.advance(by: 1)
+        await sleeper.resume()
+        await completion.waitForCount(1)
+        #expect(await client.requests == 1)
+        await scheduler.stop()
+    }
+
+    @Test func stopStartStopUsesFreshGenerations() async throws {
+        let now = Date(timeIntervalSince1970: 32_900), sleeper = TestSleeper()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(schedule: .init(nextAutomaticRefreshAt: now.addingTimeInterval(600))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { now }, sleepUntil: { try await sleeper.sleep(until: $0) }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing)
+        await scheduler.start()
+        await sleeper.waitForCall(1)
+        await scheduler.stop()
+        #expect(await scheduler.lifecycleState() == .stopped)
+        await scheduler.start()
+        await sleeper.waitForCall(2)
+        #expect(await scheduler.lifecycleState() == .running)
+        await scheduler.stop()
+        #expect(await scheduler.lifecycleState() == .stopped)
+        #expect(await client.requests == 0)
+    }
+
+    @Test func nonCancellationSleepErrorRetriesWithoutStrandingRunningLifecycle() async throws {
+        let initial = Date(timeIntervalSince1970: 33_000)
+        let clock = TestWallClock(initial), sleeper = FailingOnceSleeper(), recovery = RecoverySleeper()
+        let completion = CompletionRecorder(), id = UUID()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(id: id, schedule: .init(nextAutomaticRefreshAt: initial.addingTimeInterval(10))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { clock.now() }, sleepUntil: { try await sleeper.sleep(until: $0) },
+            sleepForRecovery: { await recovery.sleep() }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing,
+            completionHandler: { id in await completion.record(id) })
+        await scheduler.start()
+        await recovery.waitForCall(1)
+        #expect(await scheduler.lifecycleState() == .running)
+        await recovery.resume()
+        await sleeper.waitForCall(2)
+        clock.advance(by: 10)
+        await sleeper.resume()
+        await completion.waitForCount(1)
+        #expect(await client.requests == 1)
+        await scheduler.stop()
+    }
+
+    @Test func persistentSleepFailuresArePacedByDistinctRecoveryDelay() async throws {
+        let now = Date(timeIntervalSince1970: 33_500)
+        let sleeper = AlwaysFailingSleeper(), recovery = RecoverySleeper()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(schedule: .init(nextAutomaticRefreshAt: now.addingTimeInterval(600))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { now }, sleepUntil: { try await sleeper.sleep(until: $0) },
+            sleepForRecovery: { await recovery.sleep() }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing)
+        await scheduler.start()
+        await sleeper.waitForCall(1)
+        await recovery.waitForCall(1)
+        for _ in 0..<100 { await Task.yield() }
+        #expect(await sleeper.calls == 1)
+        #expect(await scheduler.lifecycleState() == .running)
+
+        await recovery.resume()
+        await sleeper.waitForCall(2)
+        await recovery.waitForCall(2)
+        for _ in 0..<100 { await Task.yield() }
+        #expect(await sleeper.calls == 2)
+        #expect(await scheduler.lifecycleState() == .running)
+        #expect(await client.requests == 0)
+        await scheduler.stop()
+        #expect(await scheduler.lifecycleState() == .stopped)
+    }
+
+    @Test func independentlyThrownCancellationErrorUsesPacedRecovery() async throws {
+        let now = Date(timeIntervalSince1970: 33_750), recovery = RecoverySleeper()
+        let (store, directory) = try await schedulerStore(instances: [
+            scheduledInstance(schedule: .init(nextAutomaticRefreshAt: now.addingTimeInterval(600))),
+        ])
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let client = SchedulerClient([])
+        let timing = RefreshTiming(now: { now }, sleepUntil: { _ in throw CancellationError() },
+            sleepForRecovery: { await recovery.sleep() }, jitter: { 0.5 })
+        let scheduler = AutomaticRefreshScheduler(store: store,
+            coordinator: RefreshCoordinator(store: store, client: client, timing: timing), timing: timing)
+        await scheduler.start()
+        await recovery.waitForCall(1)
+        #expect(await scheduler.lifecycleState() == .running)
+        #expect(await client.requests == 0)
+        await scheduler.stop()
+        #expect(await scheduler.lifecycleState() == .stopped)
     }
 
     @Test func suspendedApplicationLaunchCannotStartAfterShutdown() async throws {
