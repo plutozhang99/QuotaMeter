@@ -361,40 +361,62 @@ private struct ProviderEditor: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading) {
-            Text(existing == nil ? "Add Provider" : "Edit Provider").font(.title2).bold()
-            Form {
-                Picker("Provider", selection: $choice) { ForEach(Choice.allCases) { Text($0.rawValue).tag($0) } }
-                TextField("Display name", text: $displayName)
-                Section("Credential") {
-                    if existing != nil {
-                        Picker("API key action", selection: $keyAction) { ForEach(KeyAction.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
-                            .pickerStyle(.segmented)
+        VStack(alignment: .leading, spacing: 0) {
+            Text(existing == nil ? "Add Provider" : "Edit Provider")
+                .font(.title2).bold()
+                .padding()
+
+            Divider()
+
+            ScrollView {
+                Form {
+                    Picker("Provider", selection: $choice) { ForEach(Choice.allCases) { Text($0.rawValue).tag($0) } }
+                    TextField("Display name", text: $displayName)
+                    Section("Credential") {
+                        if existing != nil {
+                            Picker("API key action", selection: $keyAction) { ForEach(KeyAction.allCases, id: \.self) { Text($0.rawValue).tag($0) } }
+                                .pickerStyle(.segmented)
+                        }
+                        if keyAction == .replace {
+                            SecureField("API key", text: $apiKey)
+                                .accessibilityLabel("New API key")
+                            Text("The existing key is never prefilled or exposed.").font(.caption).foregroundStyle(.secondary)
+                        } else if keyAction == .clear {
+                            Label("Saving will remove the credential; refresh will be unavailable.", systemImage: "exclamationmark.triangle")
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        Text("Stored locally as plaintext in settings.json.")
+                            .font(.caption).foregroundStyle(.orange)
+                            .fixedSize(horizontal: false, vertical: true)
+                        if credentialBoundaryChanged {
+                            Label("The credential destination changed. Choose Replace or Clear; the existing key cannot be reused.", systemImage: "lock.trianglebadge.exclamationmark")
+                                .foregroundStyle(.orange)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
-                    if keyAction == .replace {
-                        SecureField("API key", text: $apiKey)
-                            .accessibilityLabel("New API key")
-                        Text("The existing key is never prefilled or exposed.").font(.caption).foregroundStyle(.secondary)
-                    } else if keyAction == .clear {
-                        Label("Saving will remove the credential; refresh will be unavailable.", systemImage: "exclamationmark.triangle")
-                    }
-                    Text("Stored locally as plaintext in settings.json.").font(.caption).foregroundStyle(.orange)
-                    if credentialBoundaryChanged {
-                        Label("The credential destination changed. Choose Replace or Clear; the existing key cannot be reused.", systemImage: "lock.trianglebadge.exclamationmark")
-                            .foregroundStyle(.orange)
-                    }
+                    if choice == .generic { genericFields }
                 }
-                if choice == .generic { genericFields }
+                .fixedSize(horizontal: false, vertical: true)
+                .padding()
             }
-            if let errorMessage { Label(errorMessage, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
-            HStack {
-                Spacer()
-                Button("Cancel") { dismiss() }.disabled(saving)
-                Button("Save") { saving = true; Task { await save() } }.keyboardShortcut(.defaultAction).disabled(saving)
+
+            Divider()
+
+            VStack(alignment: .leading, spacing: 8) {
+                if let errorMessage {
+                    Label(errorMessage, systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                HStack {
+                    Spacer()
+                    Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                    Button("Save") { saving = true; Task { await save() } }.keyboardShortcut(.defaultAction).disabled(saving)
+                }
             }
+            .padding()
         }
-        .padding()
-        .frame(minWidth: 610, idealWidth: 680, minHeight: 350, idealHeight: choice == .generic ? 720 : 350)
+        .frame(minWidth: 610, idealWidth: 680, maxWidth: 760, minHeight: 420, idealHeight: 620, maxHeight: 680)
         .interactiveDismissDisabled(saving)
     }
 
@@ -411,6 +433,7 @@ private struct ProviderEditor: View {
                 TextField("Response byte limit (1–1048576)", text: $responseLimit)
                 Text("The URL query, static headers, and request body are persisted in plaintext and may expose secrets. Keep secrets in the API key field.")
                     .font(.caption).foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
             }
             Section("Response mapping (JSONPath-lite)") {
                 TextField("Value path", text: $valuePath)
