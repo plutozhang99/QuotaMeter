@@ -3,6 +3,11 @@ import Testing
 @testable import QuotaMeterDomain
 @testable import QuotaMeterAppCore
 
+private let managerRuleID = UUID(uuidString: "11111111-1111-1111-1111-111111111111")!
+private let managerEpisodeID = UUID(uuidString: "22222222-2222-2222-2222-222222222222")!
+private func managerRule() throws -> AlertRule { .init(id: managerRuleID, metricID: "x", comparator: .atOrBelow, threshold: .count(decimal: try ExactDecimal("2"), unit: "x")) }
+private func managerEpisode(at date: Date = .now) -> AlertEpisode { .init(id: managerEpisodeID, ruleID: managerRuleID, startedAt: date, lastObservedAt: date, latestValue: .count(decimal: "1", unit: "x"), delivery: .suppressed(.appDisabled)) }
+
 private func managerStore(directorySync: @escaping AtomicSettingsStore.DirectorySync = AtomicSettingsStore.syncDirectory) -> (ProviderInstanceManager, AtomicSettingsStore, URL) {
     let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     let store = AtomicSettingsStore(fileURL: directory.appendingPathComponent(ProductConstants.settingsFileName), directorySync: directorySync)
@@ -31,12 +36,12 @@ private func managerStore(directorySync: @escaping AtomicSettingsStore.Directory
         var document = try await store.replace(with: SettingsDocument(instances: [.init(id: id, providerID: ProviderIdentifiers.deepSeek,
             displayName: "Old", credential: .apiKey(value: "old-secret"), configuration: .preset(.deepSeek), latestSnapshot: snapshot,
             latestError: .init(code: "old", userMessage: "Old"), latestRefresh: .init(outcome: .failed),
-            latestAlertEpisode: .init(metricID: "x", startedAt: .now))]))
+            alertRule: try managerRule(), latestAlertEpisode: managerEpisode())]))
         document = try await manager.save(.init(id: id, displayName: "Kimi", configuration: .preset(.kimiChina), credential: .replace("new-secret")), expectedRevision: document.revision)
         let changed = document.instances[0]
         #expect(changed.providerID == ProviderIdentifiers.kimiChina)
         #expect(changed.credential == .apiKey(value: "new-secret"))
-        #expect(changed.latestSnapshot == nil && changed.latestError == nil && changed.latestRefresh == nil && changed.latestAlertEpisode == nil)
+        #expect(changed.latestSnapshot == nil && changed.latestError == nil && changed.latestRefresh == nil && changed.alertRule == nil && changed.latestAlertEpisode == nil)
         document = try await manager.save(.init(id: id, displayName: "Kimi", configuration: .preset(.kimiChina), credential: .clear), expectedRevision: document.revision)
         #expect(document.instances[0].credential == .none)
     }
@@ -97,7 +102,7 @@ private func managerStore(directorySync: @escaping AtomicSettingsStore.Directory
         let snapshot = UsageSnapshot(capturedAt: .now, metrics: [.init(id: "x", label: "X", value: .count(decimal: "1", unit: "x"))])
         var document = try await store.replace(with: SettingsDocument(instances: [.init(id: id, providerID: ProviderIdentifiers.genericJSON,
             displayName: "Display", credential: .apiKey(value: "old-key"), configuration: .generic(original), latestSnapshot: snapshot,
-            latestError: .init(code: "old", userMessage: "Old"), latestRefresh: .init(outcome: .failed), latestAlertEpisode: .init(metricID: "x", startedAt: .now))]))
+            latestError: .init(code: "old", userMessage: "Old"), latestRefresh: .init(outcome: .failed), alertRule: try managerRule(), latestAlertEpisode: managerEpisode())]))
         let canonicalSnapshot = document.instances[0].latestSnapshot
         #expect(document.instances[0].configuration == .generic(original))
 
@@ -123,7 +128,7 @@ private func managerStore(directorySync: @escaping AtomicSettingsStore.Directory
         #expect(document.instances[0].displayName == "Renamed display")
         #expect(document.instances[0].credential == .apiKey(value: "old-key"))
         #expect(document.instances[0].latestSnapshot == canonicalSnapshot)
-        #expect(document.instances[0].latestError?.code == "old" && document.instances[0].latestRefresh?.outcome == .failed && document.instances[0].latestAlertEpisode?.metricID == "x")
+        #expect(document.instances[0].latestError?.code == "old" && document.instances[0].latestRefresh?.outcome == .failed && document.instances[0].alertRule?.id == managerRuleID && document.instances[0].latestAlertEpisode?.ruleID == managerRuleID)
 
         // Same-boundary edits may reuse the key, but every configuration inequality
         // must clear stale provider-derived state.
@@ -144,7 +149,8 @@ private func managerStore(directorySync: @escaping AtomicSettingsStore.Directory
             reset.instances[0].latestSnapshot = canonicalSnapshot
             reset.instances[0].latestError = .init(code: "old", userMessage: "Old")
             reset.instances[0].latestRefresh = .init(outcome: .failed)
-            reset.instances[0].latestAlertEpisode = .init(metricID: "x", startedAt: .now)
+            reset.instances[0].alertRule = try managerRule()
+            reset.instances[0].latestAlertEpisode = managerEpisode(at: try #require(canonicalSnapshot?.capturedAt))
             document = try await store.replace(with: reset)
 
             document = try await manager.save(.init(id: id, displayName: "Renamed display", configuration: .generic(variant), credential: .preserve), expectedRevision: document.revision)
@@ -152,7 +158,7 @@ private func managerStore(directorySync: @escaping AtomicSettingsStore.Directory
             #expect(saved.configuration == .generic(variant))
             #expect(saved.credential == .apiKey(value: "old-key"))
             #expect(saved.latestSnapshot == nil)
-            #expect(saved.latestError == nil && saved.latestRefresh == nil && saved.latestAlertEpisode == nil)
+            #expect(saved.latestError == nil && saved.latestRefresh == nil && saved.alertRule == nil && saved.latestAlertEpisode == nil)
         }
     }
 

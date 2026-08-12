@@ -65,13 +65,16 @@ public actor RefreshCoordinator {
     private let registry: AdapterRegistry
     private let client: any HTTPClient
     private let timing: RefreshTiming
+    private let notifications: any AlertNotificationClient
+    private let makeAlertEpisodeID: @Sendable () -> UUID
     private enum Admission { case accepting, draining, shutDown }
     private let arbiter = RefreshArbiter()
     private var flights: [UUID: Flight] = [:]
     private var admission = Admission.accepting
 
-    public init(store: AtomicSettingsStore, registry: AdapterRegistry = .init(), client: any HTTPClient = URLSessionHTTPClient(), timing: RefreshTiming = .init()) {
+    public init(store: AtomicSettingsStore, registry: AdapterRegistry = .init(), client: any HTTPClient = URLSessionHTTPClient(), timing: RefreshTiming = .init(), notifications: any AlertNotificationClient = NoOpAlertNotificationClient(), makeAlertEpisodeID: @escaping @Sendable () -> UUID = { UUID() }) {
         self.store = store; self.registry = registry; self.client = client; self.timing = timing
+        self.notifications = notifications; self.makeAlertEpisodeID = makeAlertEpisodeID
     }
 
     @discardableResult
@@ -82,12 +85,14 @@ public actor RefreshCoordinator {
         }
         let token = UUID()
         let store = self.store, registry = self.registry, client = self.client, timing = self.timing, arbiter = self.arbiter
+        let notifications = self.notifications, makeAlertEpisodeID = self.makeAlertEpisodeID
         let task = Task {
             try await arbiter.acquire()
             do {
                 try Task.checkCancellation()
                 let result = try await Self.performRefresh(instanceID: instanceID, trigger: trigger, store: store,
-                                                           registry: registry, client: client, timing: timing)
+                                                           registry: registry, client: client, timing: timing,
+                                                           notifications: notifications, makeAlertEpisodeID: makeAlertEpisodeID)
                 await arbiter.release()
                 return result
             } catch {
@@ -144,7 +149,9 @@ public actor RefreshCoordinator {
     }
 
     private static func performRefresh(instanceID: UUID, trigger: RefreshTrigger, store: AtomicSettingsStore,
-                                       registry: AdapterRegistry, client: any HTTPClient, timing: RefreshTiming) async throws -> UsageSnapshot {
+                                       registry: AdapterRegistry, client: any HTTPClient, timing: RefreshTiming,
+                                       notifications: any AlertNotificationClient,
+                                       makeAlertEpisodeID: @Sendable () -> UUID) async throws -> UsageSnapshot {
         let initial = try await store.read()
         guard let source = initial.instances.first(where: { $0.id == instanceID }) else { throw RefreshCoordinatorError.instanceNotFound }
         let now = timing.now()
@@ -166,6 +173,21 @@ public actor RefreshCoordinator {
             let snapshot = try persistedSnapshot(from: output, adapter: adapter, configuration: source.configuration)
             let completedAt = timing.now()
             let schedule = RefreshSchedulePolicy.success(at: completedAt)
+            var disposition: AlertDeliveryDisposition = .suppress(.appDisabled)
+            if initial.app.notificationsEnabled {
+                disposition = .claim // Irrelevant for recovery/missing/claimed continuation.
+                if let rule = source.alertRule,
+                   AlertReducer.needsDeliveryDecision(rule: rule, previous: source.latestAlertEpisode, snapshot: snapshot) {
+                    let authorization = await notifications.authorizationSnapshot()
+                    try Task.checkCancellation()
+                    disposition = authorization.isSendCapable ? .claim : .suppress(.systemNotSendCapable)
+                }
+            }
+            let reduction = source.alertRule.map {
+                AlertReducer.reduce(rule: $0, previous: source.latestAlertEpisode, snapshot: snapshot,
+                                    disposition: disposition, newEpisodeID: makeAlertEpisodeID())
+            }
+            try Task.checkCancellation()
             do {
                 _ = try await store.update { document in
                     guard document.revision == initial.revision,
@@ -175,6 +197,7 @@ public actor RefreshCoordinator {
                     document.instances[index].latestError = nil
                     document.instances[index].latestRefresh = .init(attemptedAt: attemptedAt, outcome: .succeeded)
                     document.instances[index].refreshSchedule = schedule
+                    if reduction != nil { document.instances[index].latestAlertEpisode = reduction?.episode }
                 }
             } catch let error as StorageError {
                 guard case .postRenameDurability = error else { throw error }
@@ -182,7 +205,12 @@ public actor RefreshCoordinator {
                 guard let instance = visible.instances.first(where: { $0.id == instanceID }), Identity(instance: instance) == identity,
                       snapshotsMatch(instance.latestSnapshot, snapshot), instance.latestError == nil,
                       instance.latestRefresh?.outcome == .succeeded, datesMatch(instance.latestRefresh?.attemptedAt, attemptedAt),
-                      schedulesMatch(instance.refreshSchedule, schedule) else { throw error }
+                      schedulesMatch(instance.refreshSchedule, schedule), episodesMatch(instance.latestAlertEpisode, reduction?.episode) else { throw error }
+            }
+            if reduction?.shouldDeliver == true, let rule = source.alertRule, let episode = reduction?.episode {
+                let request = AlertNotificationContent.request(instanceID: source.id, displayName: source.displayName, rule: rule, episode: episode)
+                // The claim is already durable. Delivery errors remain advisory.
+                try? await notifications.add(request)
             }
             return snapshot
         } catch is CancellationError {
@@ -238,6 +266,26 @@ public actor RefreshCoordinator {
     private static func snapshotsMatch(_ lhs: UsageSnapshot?, _ rhs: UsageSnapshot) -> Bool {
         guard let lhs else { return false }; return lhs.metrics == rhs.metrics && datesMatch(lhs.capturedAt, rhs.capturedAt)
     }
+    private static func episodesMatch(_ lhs: AlertEpisode?, _ rhs: AlertEpisode?) -> Bool {
+        switch (lhs, rhs) {
+        case (nil, nil): return true
+        case let (lhs?, rhs?):
+            guard lhs.id == rhs.id, lhs.ruleID == rhs.ruleID, lhs.latestValue == rhs.latestValue,
+                  datesMatch(lhs.startedAt, rhs.startedAt), datesMatch(lhs.lastObservedAt, rhs.lastObservedAt) else { return false }
+            switch (lhs.observedResetAt, rhs.observedResetAt) {
+            case let (a?, b?) where !datesMatch(a, b): return false
+            case (nil, nil), (_?, _?): break
+            default: return false
+            }
+            switch (lhs.delivery, rhs.delivery) {
+            case let (.suppressed(a), .suppressed(b)): return a == b
+            case let (.claimed(a), .claimed(b)): return datesMatch(a, b)
+            default: return false
+            }
+        default: return false
+        }
+    }
+    private static func datesMatch(_ lhs: Date, _ rhs: Date) -> Bool { abs(lhs.timeIntervalSince(rhs)) < 0.01 }
     private static func schedulesMatch(_ lhs: RefreshSchedule?, _ rhs: RefreshSchedule) -> Bool {
         guard let lhs else { return false }
         func close(_ a: Date?, _ b: Date?) -> Bool {

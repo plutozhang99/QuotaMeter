@@ -89,6 +89,27 @@ private struct V3ToV4RefreshScheduleMigration: DocumentMigration {
     }
 }
 
+/// v4's singular episode did not identify a rule and cannot safely be attached
+/// to the v5 typed-rule model. Remove it and never invent a rule.
+private struct V4ToV5TypedAlertMigration: DocumentMigration {
+    let sourceVersion = 4
+    let destinationVersion = 5
+    func migrate(_ data: Data) throws -> Data {
+        guard var object = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw MigrationError.malformedEnvelope
+        }
+        if var instances = object["instances"] as? [[String: Any]] {
+            for index in instances.indices {
+                instances[index].removeValue(forKey: "latestAlertEpisode")
+                instances[index].removeValue(forKey: "alertRule")
+            }
+            object["instances"] = instances
+        }
+        object["schemaVersion"] = destinationVersion
+        return try JSONSerialization.data(withJSONObject: object)
+    }
+}
+
 public struct SequentialDocumentMigrator: Sendable {
     private let migrations: [Int: any DocumentMigration]
     public init(migrations: [any DocumentMigration] = []) {
@@ -96,6 +117,7 @@ public struct SequentialDocumentMigrator: Sendable {
             1: V1ToV2CredentialTagMigration(),
             2: V2ToV3ProviderConfigurationMigration(),
             3: V3ToV4RefreshScheduleMigration(),
+            4: V4ToV5TypedAlertMigration(),
         ]
         for migration in migrations { indexed[migration.sourceVersion] = migration }
         self.migrations = indexed

@@ -135,6 +135,9 @@ public actor ProviderInstanceManager {
                 replacement.latestRefresh = nil
                 replacement.refreshSchedule = nil
                 replacement.latestAlertEpisode = nil
+                // Configuration equality is the only established stable-metric
+                // identity guarantee. Credential-only edits retain the rule.
+                if old.configuration != replacement.configuration { replacement.alertRule = nil }
             }
             proposed.instances[index] = replacement
         } else {
@@ -185,6 +188,44 @@ public actor ProviderInstanceManager {
         }
         let expectedSelection = proposed.widget.selectedInstanceIDs
         return try await replaceReconciling(proposed) { $0.widget.selectedInstanceIDs == expectedSelection }
+    }
+
+    @discardableResult
+    public func setAlertRule(instanceID: UUID, rule: AlertRule?, expectedRevision: UInt64) async throws -> SettingsDocument {
+        let current = try await store.read()
+        guard current.revision == expectedRevision else {
+            throw StorageError.revisionConflict(expected: expectedRevision, actual: current.revision)
+        }
+        guard let index = current.instances.firstIndex(where: { $0.id == instanceID }) else {
+            throw ProviderInstanceManagerError.instanceNotFound
+        }
+        let normalized: AlertRule?
+        do { normalized = try rule?.normalized() }
+        catch { throw ProviderInstanceManagerError.invalidConfiguration }
+        var proposed = current
+        let existing = proposed.instances[index].alertRule
+        let equivalent = existing.flatMap { old in normalized.map { old.isSemanticallyEquivalent(to: $0) } } == true
+        if !equivalent, existing != normalized {
+            proposed.instances[index].alertRule = normalized
+            proposed.instances[index].latestAlertEpisode = nil
+        }
+        let expectedRule = proposed.instances[index].alertRule
+        let expectedEpisode = proposed.instances[index].latestAlertEpisode
+        return try await replaceReconciling(proposed) { visible in
+            guard let value = visible.instances.first(where: { $0.id == instanceID }) else { return false }
+            return value.alertRule == expectedRule && value.latestAlertEpisode == expectedEpisode
+        }
+    }
+
+    @discardableResult
+    public func setNotificationsEnabled(_ enabled: Bool, expectedRevision: UInt64) async throws -> SettingsDocument {
+        let current = try await store.read()
+        guard current.revision == expectedRevision else {
+            throw StorageError.revisionConflict(expected: expectedRevision, actual: current.revision)
+        }
+        var proposed = current
+        proposed.app.notificationsEnabled = enabled
+        return try await replaceReconciling(proposed) { $0.app.notificationsEnabled == enabled }
     }
 
     private func resolvedCredential(_ edit: CredentialEdit, existing: CredentialReference?) throws -> CredentialReference {

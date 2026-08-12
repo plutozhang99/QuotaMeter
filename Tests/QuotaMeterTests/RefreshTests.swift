@@ -166,14 +166,19 @@ private func response(for url: URL) -> Data {
         defer { try? FileManager.default.removeItem(at: directory) }
         let url = directory.appendingPathComponent(ProductConstants.settingsFileName)
         let id = UUID()
+        let rule = AlertRule(metricID: "total:USD", comparator: .atOrBelow,
+            threshold: .money(decimal: try ExactDecimal("100"), currency: "USD", unit: "balance"))
         _ = try await AtomicSettingsStore(fileURL: url).replace(with: SettingsDocument(instances: [.init(id: id,
-            providerID: ProviderIdentifiers.deepSeek, displayName: "DeepSeek", credential: .apiKey(value: "key"), configuration: .preset(.deepSeek))]))
+            providerID: ProviderIdentifiers.deepSeek, displayName: "DeepSeek", credential: .apiKey(value: "key"), configuration: .preset(.deepSeek), alertRule: rule)]))
         let uncertainStore = AtomicSettingsStore(fileURL: url, directorySync: { _ in
             throw StorageError.postRenameDurability(operation: "sync-directory", code: 5)
         })
         let client = ScriptedClient { request in (200, response(for: request.url!)) }
         _ = try await RefreshCoordinator(store: uncertainStore, client: client).refresh(instanceID: id)
-        #expect(try await uncertainStore.read().instances[0].latestRefresh?.outcome == .succeeded)
+        let reconciled = try await uncertainStore.read().instances[0]
+        #expect(reconciled.latestRefresh?.outcome == .succeeded)
+        #expect(reconciled.latestAlertEpisode?.ruleID == rule.id)
+        #expect(reconciled.latestAlertEpisode?.delivery == .suppressed(.appDisabled))
 
         let metric = UsageMetric(id: "x", label: "X", value: .count(decimal: "1", unit: "x"))
         let wrongStable = AdapterSnapshot(stableID: "wrong", metrics: [metric], provenance: .init(providerID: ProviderIdentifiers.deepSeek,

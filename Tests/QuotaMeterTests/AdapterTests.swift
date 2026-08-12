@@ -338,7 +338,7 @@ func kimiRejectsZeroStatusFalseAndNonzeroCode(body: String, expected: AdapterErr
             instances[0].removeValue(forKey: "configuration"); object["instances"] = instances
         }
         let migrated = try SequentialDocumentMigrator().decode(JSONSerialization.data(withJSONObject: object))
-        #expect(migrated.schemaVersion == 4)
+        #expect(migrated.schemaVersion == 5)
         #expect(migrated.instances[0].credential == .keychain(service: "legacy", account: "preserved"))
         #expect(migrated.instances[0].configuration == nil)
     }

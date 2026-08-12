@@ -117,7 +117,7 @@ private func scheduledInstance(id: UUID = UUID(), schedule: RefreshSchedule? = n
             instances[0].removeValue(forKey: "refreshSchedule"); object["instances"] = instances
         }
         let migrated = try SequentialDocumentMigrator().decode(JSONSerialization.data(withJSONObject: object))
-        #expect(migrated.schemaVersion == 4)
+        #expect(migrated.schemaVersion == 5)
         #expect(migrated.instances[0].refreshSchedule == nil)
         #expect(RefreshSchedulePolicy.decision(for: nil, trigger: .automatic, now: Date(timeIntervalSince1970: 100)) == .refresh)
     }

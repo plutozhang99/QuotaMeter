@@ -1,7 +1,7 @@
 import Foundation
 
 public enum SchemaConstants {
-    public static let currentVersion = 4
+    public static let currentVersion = 5
     public static let maximumWidgetInstances = 4
     public static let maximumRetryAttempt = 31
 }
@@ -68,11 +68,13 @@ public struct ProviderInstance: Codable, Equatable, Identifiable, Sendable {
     public var latestRefresh: RefreshState?
     /// Latest-only automatic scheduling state. It contains no request or provider data.
     public var refreshSchedule: RefreshSchedule?
+    /// At most one typed rule and one latest-only active episode are retained.
+    public var alertRule: AlertRule?
     public var latestAlertEpisode: AlertEpisode?
 
-    public init(id: UUID = UUID(), providerID: String, displayName: String, credential: CredentialReference = .none, configuration: ProviderConfiguration? = nil, latestSnapshot: UsageSnapshot? = nil, latestError: ProviderFailure? = nil, latestRefresh: RefreshState? = nil, refreshSchedule: RefreshSchedule? = nil, latestAlertEpisode: AlertEpisode? = nil) {
+    public init(id: UUID = UUID(), providerID: String, displayName: String, credential: CredentialReference = .none, configuration: ProviderConfiguration? = nil, latestSnapshot: UsageSnapshot? = nil, latestError: ProviderFailure? = nil, latestRefresh: RefreshState? = nil, refreshSchedule: RefreshSchedule? = nil, alertRule: AlertRule? = nil, latestAlertEpisode: AlertEpisode? = nil) {
         self.id = id; self.providerID = providerID; self.displayName = displayName; self.credential = credential; self.configuration = configuration
-        self.latestSnapshot = latestSnapshot; self.latestError = latestError; self.latestRefresh = latestRefresh; self.refreshSchedule = refreshSchedule; self.latestAlertEpisode = latestAlertEpisode
+        self.latestSnapshot = latestSnapshot; self.latestError = latestError; self.latestRefresh = latestRefresh; self.refreshSchedule = refreshSchedule; self.alertRule = alertRule; self.latestAlertEpisode = latestAlertEpisode
     }
 
     func validated() throws -> Self {
@@ -86,6 +88,32 @@ public struct ProviderInstance: Codable, Equatable, Identifiable, Sendable {
         }
         var copy = self
         if let snapshot = latestSnapshot { copy.latestSnapshot = try snapshot.normalized() }
+        if let rule = alertRule { copy.alertRule = try rule.normalized() }
+        if let episode = latestAlertEpisode {
+            guard let rule = copy.alertRule, episode.ruleID == rule.id else { throw SchemaError.orphanedAlertEpisode }
+            let episode = try episode.normalized()
+            guard episode.startedAt <= episode.lastObservedAt,
+                  episode.observedResetAt.map({ $0 > episode.lastObservedAt }) ?? true,
+                  (try? AlertReducer.isBreached(value: episode.latestValue, rule: rule)) == true else {
+                throw SchemaError.invalidAlertEpisode
+            }
+            if case let .claimed(at) = episode.delivery,
+               !(episode.startedAt...episode.lastObservedAt).contains(at) { throw SchemaError.invalidAlertEpisode }
+            if let snapshot = copy.latestSnapshot,
+               let metric = snapshot.metrics.first(where: { $0.id == rule.metricID }),
+               let breached = try? AlertReducer.isBreached(value: metric.value, rule: rule) {
+                // If the current metric is evaluable, the derived episode must be
+                // exactly its latest breached observation. Missing/incompatible
+                // metrics remain readable and preserve the prior active episode.
+                guard breached, try metric.value.normalized() == episode.latestValue,
+                      snapshot.capturedAt.timeIntervalSince(episode.lastObservedAt) < 0.01 else {
+                    // A latest provider sample may have a rolled-back wall clock,
+                    // but it cannot be logically newer than the episode state.
+                    throw SchemaError.invalidAlertEpisode
+                }
+            }
+            copy.latestAlertEpisode = episode
+        }
         return copy
     }
 }
@@ -155,12 +183,12 @@ public enum MetricValue: Codable, Equatable, Sendable {
             guard (0...10_000).contains(points) else { throw SchemaError.invalidBasisPoints }
             return self
         case let .money(decimal, currency, unit):
-            return .money(decimal: try Self.decimal(decimal), currency: try Self.nonempty(currency).uppercased(), unit: try Self.nonempty(unit))
+            return .money(decimal: try Self.decimal(decimal), currency: try Self.nonemptyValue(currency).uppercased(), unit: try Self.nonemptyValue(unit))
         case let .count(decimal, unit):
-            return .count(decimal: try Self.decimal(decimal), unit: try Self.nonempty(unit))
+            return .count(decimal: try Self.decimal(decimal), unit: try Self.nonemptyValue(unit))
         }
     }
-    private static func nonempty(_ input: String) throws -> String {
+    static func nonemptyValue(_ input: String) throws -> String {
         let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !value.isEmpty else { throw SchemaError.emptyMetricUnit }
         return value
@@ -218,15 +246,108 @@ public struct RefreshSchedule: Codable, Equatable, Sendable {
     }
 }
 
-public struct AlertEpisode: Codable, Equatable, Sendable {
+public enum AlertComparator: String, Codable, Equatable, Sendable { case atOrBelow, atOrAbove }
+
+public enum AlertThreshold: Codable, Equatable, Sendable {
+    case percentage(basisPoints: Int)
+    case money(decimal: ExactDecimal, currency: String, unit: String)
+    case count(decimal: ExactDecimal, unit: String)
+
+    private enum CodingKeys: String, CodingKey { case type, basisPoints, decimal, currency, unit }
+    private enum Kind: String, Codable { case percentage, money, count }
+
+    public func normalized() throws -> Self {
+        switch self {
+        case let .percentage(points):
+            guard (0...10_000).contains(points) else { throw SchemaError.invalidBasisPoints }
+            return self
+        case let .money(decimal, currency, unit):
+            return .money(decimal: decimal, currency: try MetricValue.nonemptyValue(currency).uppercased(), unit: try MetricValue.nonemptyValue(unit))
+        case let .count(decimal, unit):
+            return .count(decimal: decimal, unit: try MetricValue.nonemptyValue(unit))
+        }
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(Kind.self, forKey: .type) {
+        case .percentage: self = .percentage(basisPoints: try c.decode(Int.self, forKey: .basisPoints))
+        case .money: self = .money(decimal: try c.decode(ExactDecimal.self, forKey: .decimal), currency: try c.decode(String.self, forKey: .currency), unit: try c.decode(String.self, forKey: .unit))
+        case .count: self = .count(decimal: try c.decode(ExactDecimal.self, forKey: .decimal), unit: try c.decode(String.self, forKey: .unit))
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .percentage(points): try c.encode(Kind.percentage, forKey: .type); try c.encode(points, forKey: .basisPoints)
+        case let .money(decimal, currency, unit): try c.encode(Kind.money, forKey: .type); try c.encode(decimal, forKey: .decimal); try c.encode(currency, forKey: .currency); try c.encode(unit, forKey: .unit)
+        case let .count(decimal, unit): try c.encode(Kind.count, forKey: .type); try c.encode(decimal, forKey: .decimal); try c.encode(unit, forKey: .unit)
+        }
+    }
+}
+
+public struct AlertRule: Codable, Equatable, Sendable, Identifiable {
+    public var id: UUID
     public var metricID: String
+    public var comparator: AlertComparator
+    public var threshold: AlertThreshold
+    public init(id: UUID = UUID(), metricID: String, comparator: AlertComparator, threshold: AlertThreshold) {
+        self.id = id; self.metricID = metricID; self.comparator = comparator; self.threshold = threshold
+    }
+    public func normalized() throws -> Self {
+        let metricID = metricID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !metricID.isEmpty else { throw SchemaError.emptyMetricIdentity }
+        return .init(id: id, metricID: metricID, comparator: comparator, threshold: try threshold.normalized())
+    }
+
+    public func isSemanticallyEquivalent(to other: Self) -> Bool {
+        guard id == other.id, metricID == other.metricID, comparator == other.comparator else { return false }
+        switch (threshold, other.threshold) {
+        case let (.percentage(a), .percentage(b)): return a == b
+        case let (.money(a, ac, au), .money(b, bc, bu)): return a.decimal == b.decimal && ac == bc && au == bu
+        case let (.count(a, au), .count(b, bu)): return a.decimal == b.decimal && au == bu
+        default: return false
+        }
+    }
+}
+
+public enum AlertSuppressionReason: String, Codable, Equatable, Sendable { case appDisabled, systemNotSendCapable }
+public enum AlertDeliveryState: Codable, Equatable, Sendable {
+    case suppressed(AlertSuppressionReason)
+    case claimed(at: Date)
+    private enum CodingKeys: String, CodingKey { case type, reason, at }
+    private enum Kind: String, Codable { case suppressed, claimed }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        switch try c.decode(Kind.self, forKey: .type) {
+        case .suppressed: self = .suppressed(try c.decode(AlertSuppressionReason.self, forKey: .reason))
+        case .claimed: self = .claimed(at: try c.decode(Date.self, forKey: .at))
+        }
+    }
+    public func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .suppressed(reason): try c.encode(Kind.suppressed, forKey: .type); try c.encode(reason, forKey: .reason)
+        case let .claimed(at): try c.encode(Kind.claimed, forKey: .type); try c.encode(at, forKey: .at)
+        }
+    }
+}
+
+public struct AlertEpisode: Codable, Equatable, Sendable, Identifiable {
+    public var id: UUID
+    public var ruleID: UUID
     public var startedAt: Date
-    public var lastNotifiedAt: Date?
-    public init(metricID: String, startedAt: Date, lastNotifiedAt: Date? = nil) { self.metricID = metricID; self.startedAt = startedAt; self.lastNotifiedAt = lastNotifiedAt }
+    public var lastObservedAt: Date
+    public var observedResetAt: Date?
+    public var latestValue: MetricValue
+    public var delivery: AlertDeliveryState
+    public init(id: UUID, ruleID: UUID, startedAt: Date, lastObservedAt: Date, observedResetAt: Date? = nil, latestValue: MetricValue, delivery: AlertDeliveryState) {
+        self.id = id; self.ruleID = ruleID; self.startedAt = startedAt; self.lastObservedAt = lastObservedAt; self.observedResetAt = observedResetAt; self.latestValue = latestValue; self.delivery = delivery
+    }
+    public func normalized() throws -> Self { var copy = self; copy.latestValue = try latestValue.normalized(); return copy }
 }
 
 public enum SchemaError: Error, Equatable, Sendable {
     case unsupportedVersion(Int), tooManyWidgetInstances, duplicateWidgetInstanceID, duplicateInstanceID, unknownWidgetInstance
     case duplicateMetricID, emptyProviderID, providerIdentityMismatch, emptyMetricIdentity, invalidBasisPoints, invalidDecimalString, emptyMetricUnit
-    case invalidRefreshSchedule
+    case invalidRefreshSchedule, orphanedAlertEpisode, invalidAlertEpisode
 }
