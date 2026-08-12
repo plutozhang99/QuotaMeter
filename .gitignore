@@ -2,3 +2,20 @@
 .DS_Store
 xcuserdata/
 *.xcuserstate
+
+# Local signing/provisioning artifacts
+*.mobileprovision
+*.provisionprofile
+*.p12
+*.pfx
+*.xcarchive/
+
+# Local secrets and environment overrides (keep shareable examples trackable)
+.env
+.env.*
+!.env.example
+!.env.sample
+.secrets
+secrets.local
+id_rsa
+id_ed25519
