@@ -2,8 +2,59 @@ import SwiftUI
 import AppKit
 import WidgetKit
 import ServiceManagement
+import UserNotifications
 import QuotaMeterDomain
 import QuotaMeterAppCore
+
+private final class ForegroundNotificationDelegate: NSObject, UNUserNotificationCenterDelegate {
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
+                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {
+        completionHandler([.banner, .list])
+    }
+}
+
+/// One checked isolation domain constructs, owns, and accesses the framework
+/// center. Neither the center nor its retained delegate crosses actor isolation.
+actor MacAlertNotificationClient: AlertNotificationClient {
+    private let center: UNUserNotificationCenter
+    private let foregroundDelegate: ForegroundNotificationDelegate
+
+    init() {
+        let center = UNUserNotificationCenter.current()
+        let foregroundDelegate = ForegroundNotificationDelegate()
+        center.delegate = foregroundDelegate
+        self.center = center
+        self.foregroundDelegate = foregroundDelegate
+    }
+
+    func authorizationSnapshot() async -> NotificationAuthorizationSnapshot {
+        let settings = await center.notificationSettings()
+        let status: NotificationAuthorizationStatus = switch settings.authorizationStatus {
+        case .notDetermined: .notDetermined
+        case .denied: .denied
+        case .authorized: .authorized
+        case .provisional: .provisional
+        @unknown default: .unknown
+        }
+        // Badges/sounds are not requested. Alert presentation is required and
+        // every unknown or disabled value fails closed.
+        return .init(status: status, alertsEnabled: settings.alertSetting == .enabled)
+    }
+
+    func requestAuthorization() async throws -> NotificationAuthorizationSnapshot {
+        _ = try await center.requestAuthorization(options: [.alert])
+        // The Boolean result is not authoritative; always re-query settings.
+        return await authorizationSnapshot()
+    }
+
+    func add(_ request: AdvisoryNotificationRequest) async throws {
+        let content = UNMutableNotificationContent()
+        content.title = request.title
+        content.body = request.body
+        // No userInfo, credentials, identifiers, headers, or raw payloads.
+        try await center.add(UNNotificationRequest(identifier: request.identifier, content: content, trigger: nil))
+    }
+}
 
 @MainActor
 final class QuotaMeterLifecycleDelegate: NSObject, NSApplicationDelegate {
@@ -58,13 +109,14 @@ struct QuotaMeterApp: App {
         }
         Settings {
             SettingsView(model: model)
-                .task { await model.load() }
+                .task { await model.load(); await model.refreshNotificationAuthorization() }
         }
     }
 }
 
 private struct MenuContent: View {
     @Bindable var model: AppModel
+    @State private var alerting: ProviderInstance?
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -76,21 +128,32 @@ private struct MenuContent: View {
             else if model.instances.isEmpty { Label("No providers configured", systemImage: "tray") }
             else {
                 ForEach(model.instances) { instance in
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack {
+                    HStack(alignment: .top) {
+                        VStack(alignment: .leading, spacing: 3) {
                             Label(instance.displayName, systemImage: model.status(for: instance).symbol)
-                            Spacer()
-                            Button { model.toggleRefresh(instance.id) } label: {
-                                Image(systemName: model.refreshing.contains(instance.id) ? "xmark.circle" : "arrow.clockwise")
+                            ForEach(instance.latestSnapshot?.metrics.prefix(2) ?? []) { metric in
+                                Text("\(metric.label): \(metric.value.summary)").font(.caption).foregroundStyle(.secondary)
                             }
+                            Text(model.status(for: instance).text).font(.caption2).foregroundStyle(.secondary)
+                            if let alert = model.alertStatus(for: instance) {
+                                Label(alert.text, systemImage: alert.symbol)
+                                    .font(.caption2).foregroundStyle(.secondary)
+                                    .lineLimit(2).truncationMode(.tail)
+                                    .accessibilityLabel(alert.text)
+                            }
+                        }
+                        .accessibilityElement(children: .combine)
+                        Spacer()
+                        Button { alerting = instance } label: { Image(systemName: "bell.badge") }
                             .buttonStyle(.plain)
-                            .disabled(!model.refreshing.contains(instance.id) && !model.refreshAvailability(for: instance).canRefresh)
-                            .accessibilityLabel(model.refreshing.contains(instance.id) ? "Cancel refresh for \(instance.displayName)" : "Refresh \(instance.displayName)")
+                            .accessibilityLabel("Alerts for \(instance.displayName)")
+                            .accessibilityHint("Opens the threshold alert editor")
+                        Button { model.toggleRefresh(instance.id) } label: {
+                            Image(systemName: model.refreshing.contains(instance.id) ? "xmark.circle" : "arrow.clockwise")
                         }
-                        ForEach(instance.latestSnapshot?.metrics.prefix(2) ?? []) { metric in
-                            Text("\(metric.label): \(metric.value.summary)").font(.caption).foregroundStyle(.secondary)
-                        }
-                        Text(model.status(for: instance).text).font(.caption2).foregroundStyle(.secondary)
+                        .buttonStyle(.plain)
+                        .disabled(!model.refreshing.contains(instance.id) && !model.refreshAvailability(for: instance).canRefresh)
+                        .accessibilityLabel(model.refreshing.contains(instance.id) ? "Cancel refresh for \(instance.displayName)" : "Refresh \(instance.displayName)")
                     }
                 }
             }
@@ -101,6 +164,7 @@ private struct MenuContent: View {
             Button("Quit") { model.quit() }
         }
         .padding().frame(width: 310)
+        .sheet(item: $alerting) { AlertRuleEditor(model: model, instanceID: $0.id) }
     }
 }
 
@@ -108,6 +172,7 @@ private struct SettingsView: View {
     @Bindable var model: AppModel
     @State private var editing: ProviderInstance?
     @State private var deleting: ProviderInstance?
+    @State private var alerting: ProviderInstance?
     @State private var adding = false
 
     var body: some View {
@@ -125,15 +190,18 @@ private struct SettingsView: View {
             } else {
                 List(model.instances) { instance in
                     HStack(spacing: 12) {
-                        Label(model.status(for: instance).text, systemImage: model.status(for: instance).symbol)
-                            .frame(width: 155, alignment: .leading)
                         VStack(alignment: .leading) {
-                            Text(instance.displayName).font(.headline)
+                            Label(instance.displayName, systemImage: model.status(for: instance).symbol).font(.headline)
                             Text(instance.providerID).font(.caption).foregroundStyle(.secondary)
                             ForEach(instance.latestSnapshot?.metrics ?? []) { metric in
                                 Text("\(metric.label): \(metric.value.summary)").font(.caption)
                             }
+                            Text(model.status(for: instance).text).font(.caption).foregroundStyle(.secondary)
+                            if let alert = model.alertStatus(for: instance) {
+                                Label(alert.text, systemImage: alert.symbol).font(.caption).foregroundStyle(.secondary)
+                            }
                         }
+                        .accessibilityElement(children: .combine)
                         Spacer()
                         Toggle("Widget", isOn: Binding(
                             get: { model.widgetIDs.contains(instance.id) },
@@ -142,12 +210,17 @@ private struct SettingsView: View {
                         Button(model.refreshing.contains(instance.id) ? "Cancel" : "Refresh") { model.toggleRefresh(instance.id) }
                             .disabled(!model.refreshing.contains(instance.id) && !model.refreshAvailability(for: instance).canRefresh)
                             .help(model.refreshAvailability(for: instance).reason ?? "Refresh now")
+                        Button("Alerts…") { alerting = instance }
+                            .accessibilityLabel("Alerts for \(instance.displayName)")
+                            .accessibilityHint("Opens the threshold alert editor")
                         Button("Edit") { editing = instance }
                         Button("Delete", role: .destructive) { deleting = instance }
                     }
                     .padding(.vertical, 5)
                 }
             }
+            Divider()
+            notificationSettings
             Divider()
             Toggle("Launch at login", isOn: Binding(
                 get: { model.launchAtLogin },
@@ -161,11 +234,61 @@ private struct SettingsView: View {
         .padding().frame(minWidth: 800, minHeight: 480)
         .sheet(isPresented: $adding) { ProviderEditor(model: model, existing: nil) }
         .sheet(item: $editing) { ProviderEditor(model: model, existing: $0) }
+        .sheet(item: $alerting) { AlertRuleEditor(model: model, instanceID: $0.id) }
         .alert("Delete provider?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), presenting: deleting) { instance in
             Button("Delete", role: .destructive) { deleting = nil; Task { await model.delete(instance.id) } }
             Button("Cancel", role: .cancel) { deleting = nil }
         } message: { instance in
             Text("This permanently removes \(instance.displayName) and its saved readings.")
+        }
+    }
+
+    @ViewBuilder private var notificationSettings: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Threshold Notifications").font(.headline)
+            if !model.settingsLoaded {
+                ProgressView("Loading notification preferences…").controlSize(.small)
+            } else {
+                Toggle("Send threshold notifications", isOn: Binding(
+                    get: { model.document.app.notificationsEnabled },
+                    set: { enabled in Task { await model.setNotificationsEnabled(enabled) } }
+                ))
+                .accessibilityHint("Controls QuotaMeter's notification intent independently from macOS permission")
+                if model.notificationAuthorizationChecking {
+                    ProgressView("Checking macOS notification status…").controlSize(.small)
+                } else {
+                    switch model.notificationAuthorization.status {
+                    case .notDetermined:
+                        Text("QuotaMeter has not requested macOS notification permission. Rules stay saved if permission is not granted.")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Button("Enable Notifications…") { Task { await model.requestNotificationAuthorization() } }
+                            .accessibilityHint("Requests macOS alert permission; this appears only after your click")
+                    case .authorized where model.notificationAuthorization.alertsEnabled,
+                         .provisional where model.notificationAuthorization.alertsEnabled:
+                        Label(model.notificationAuthorization.status == .provisional ? "Allowed provisionally by macOS" : "Allowed by macOS",
+                              systemImage: "checkmark.circle")
+                            .font(.caption).foregroundStyle(.secondary)
+                    case .denied:
+                        notificationBlockedWarning("Notifications are blocked by macOS. Existing rules remain active, but banners cannot be delivered.")
+                    case .authorized, .provisional:
+                        notificationBlockedWarning("macOS permission exists, but alert presentation is disabled. Existing rules remain saved.")
+                    case .unknown:
+                        notificationBlockedWarning("Notification permission is unavailable or could not be read. Delivery is blocked for safety.")
+                    }
+                }
+            }
+            if let permissionMessage = model.notificationMessage {
+                Label(permissionMessage, systemImage: "exclamationmark.triangle").font(.caption)
+            }
+        }
+    }
+
+    private func notificationBlockedWarning(_ text: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Label(text, systemImage: "exclamationmark.triangle.fill").foregroundStyle(.orange)
+            Text("System Settings → Notifications → QuotaMeter").font(.caption).bold()
+            Button("Open System Settings…") { model.openSystemSettings() }
+                .accessibilityHint("Opens the System Settings app; then choose Notifications and QuotaMeter")
         }
     }
 }
@@ -343,6 +466,198 @@ private struct ProviderEditor: View {
     }
 }
 
+private struct AlertRuleEditor: View {
+    @Environment(\.dismiss) private var dismiss
+    let model: AppModel
+    let instanceID: UUID
+    @State private var metricID: String
+    @State private var comparator: AlertComparator
+    @State private var thresholdText: String
+    @State private var expectedRevision: UInt64
+    @State private var originalRule: AlertRule?
+    @State private var draftRuleID: UUID
+    @State private var errorMessage: String?
+    @State private var thresholdValidationVisible = false
+    @State private var hasConflict = false
+    @State private var confirmingRemoval = false
+    @State private var saving = false
+    @FocusState private var thresholdFocused: Bool
+
+    init(model: AppModel, instanceID: UUID) {
+        self.model = model
+        self.instanceID = instanceID
+        let instance = model.instances.first { $0.id == instanceID }
+        let rule = instance?.alertRule
+        _metricID = State(initialValue: rule?.metricID ?? instance?.latestSnapshot?.metrics.first?.id ?? "")
+        _comparator = State(initialValue: rule?.comparator ?? .atOrBelow)
+        _thresholdText = State(initialValue: rule.map { AlertThresholdInput.editorText(for: $0.threshold) } ?? "")
+        _expectedRevision = State(initialValue: model.document.revision)
+        _originalRule = State(initialValue: rule)
+        _draftRuleID = State(initialValue: rule?.id ?? UUID())
+    }
+
+    private var instance: ProviderInstance? { model.instances.first { $0.id == instanceID } }
+    private var metrics: [UsageMetric] { instance?.latestSnapshot?.metrics ?? [] }
+    private var metric: UsageMetric? { metrics.first { $0.id == metricID } }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Threshold Alert").font(.title2).bold()
+            Text(instance?.displayName ?? "Provider").foregroundStyle(.secondary)
+            if metrics.isEmpty {
+                ContentUnavailableView("Metrics unavailable", systemImage: "bell.slash",
+                    description: Text("A successful refresh is required before a threshold rule can be created. No rule will be invented."))
+                if instance?.alertRule != nil {
+                    Label("Alert paused · Metric unavailable", systemImage: "pause.circle")
+                }
+                Button("Refresh Now") { Task { await refreshMetrics() } }
+                    .disabled(instance.map { !model.refreshAvailability(for: $0).canRefresh } ?? true)
+                    .accessibilityHint("Refreshes this provider to load stable metrics")
+            } else {
+                Form {
+                    Picker("Metric", selection: $metricID) {
+                        ForEach(metrics) { Text($0.label).tag($0.id) }
+                    }
+                    .accessibilityLabel("Alert metric")
+                    .accessibilityHint("Selects the stable metric this rule follows")
+                    Picker("Condition", selection: $comparator) {
+                        Text("At or below").tag(AlertComparator.atOrBelow)
+                        Text("At or above").tag(AlertComparator.atOrAbove)
+                    }
+                    .accessibilityLabel("Alert condition")
+                    TextField(metric.map(thresholdLabel) ?? "Threshold", text: $thresholdText)
+                        .focused($thresholdFocused)
+                        .accessibilityLabel("Exact alert threshold")
+                        .accessibilityHint(displayedValidationMessage.map { "\(thresholdHint). Error: \($0)" } ?? thresholdHint)
+                    if let displayedValidationMessage {
+                        Text(displayedValidationMessage).font(.caption).foregroundStyle(.red)
+                            .accessibilityLabel("Threshold error: \(displayedValidationMessage)")
+                    }
+                    if let metric { Text(bindingDescription(metric.value)).font(.caption).foregroundStyle(.secondary) }
+                }
+                if let instance, instance.alertRule != nil && !AlertPresentationPolicy.metricIsEvaluable(for: instance) {
+                    Label("Alert paused · Metric unavailable or incompatible", systemImage: "pause.circle")
+                }
+            }
+            if let errorMessage { Label(errorMessage, systemImage: "exclamationmark.triangle").foregroundStyle(.red) }
+            Spacer()
+            HStack {
+                if originalRule != nil {
+                    Button("Remove Rule…", role: .destructive) { confirmingRemoval = true }.disabled(saving)
+                        .accessibilityHint("Asks for confirmation before deleting this rule and clearing its alert episode")
+                }
+                if hasConflict {
+                    Button("Reload Rule") { reloadDraft() }.disabled(saving)
+                        .accessibilityHint("Reloads the latest saved rule and revision")
+                }
+                Spacer()
+                Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).disabled(saving)
+                Button("Save Rule") { Task { await save() } }.keyboardShortcut(.defaultAction)
+                    .disabled(saving || metric == nil)
+            }
+        }
+        .padding().frame(minWidth: 520, minHeight: 430)
+        .interactiveDismissDisabled(saving)
+        .alert("Remove threshold rule?", isPresented: $confirmingRemoval) {
+            Button("Remove Rule", role: .destructive) { Task { await remove() } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Removing this rule also clears its active alert episode. This cannot be undone.")
+        }
+        .onChange(of: metricID) { _, _ in errorMessage = nil }
+        .onChange(of: thresholdText) { _, _ in
+            errorMessage = nil
+            thresholdValidationVisible = true
+        }
+    }
+
+    private func thresholdLabel(_ metric: UsageMetric) -> String {
+        if case .percentage = metric.value { return "Threshold percent" }
+        return "Exact threshold"
+    }
+    private var thresholdHint: String {
+        if case .percentage? = metric?.value { return "Enter 0 through 100 with at most two decimal places" }
+        return "Enter a nonnegative exact decimal; scientific notation is accepted"
+    }
+    private func bindingDescription(_ value: MetricValue) -> String {
+        switch value {
+        case .percentage: return "Percentage · 0–100 · up to 2 decimal places"
+        case let .money(_, currency, unit): return "Money · \(currency) · \(unit)"
+        case let .count(_, unit): return "Count · \(unit)"
+        }
+    }
+    private var displayedValidationMessage: String? {
+        thresholdValidationVisible ? validationMessage : nil
+    }
+    private var validationMessage: String? {
+        guard let metric else { return "Select an available metric." }
+        guard !thresholdText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return "Enter a threshold." }
+        do { _ = try AlertThresholdInput.parse(thresholdText, matching: metric.value); return nil }
+        catch let error as AlertThresholdInputError { return thresholdMessage(error) }
+        catch { return "Enter a valid exact threshold." }
+    }
+    private func thresholdMessage(_ error: AlertThresholdInputError) -> String {
+        switch error {
+        case .invalidPercentage: "Enter a percentage with at most two decimal places."
+        case .percentageOutOfRange: "Percentage must be from 0 through 100."
+        case .invalidDecimal: "Enter a valid exact decimal threshold."
+        case .negativeDecimal: "Threshold cannot be negative."
+        }
+    }
+
+    @MainActor private func save() async {
+        errorMessage = nil
+        thresholdValidationVisible = true
+        guard let metric, validationMessage == nil else { thresholdFocused = true; return }
+        saving = true; defer { saving = false }
+        do {
+            let threshold = try AlertThresholdInput.parse(thresholdText, matching: metric.value)
+            let rule = AlertRule(id: draftRuleID, metricID: metric.id, comparator: comparator, threshold: threshold)
+            try await model.setAlertRule(instanceID: instanceID, rule: rule, expectedRevision: expectedRevision)
+            dismiss()
+        } catch let error as AlertThresholdInputError {
+            errorMessage = thresholdMessage(error); thresholdFocused = true
+        } catch let error as StorageError {
+            if case .revisionConflict = error {
+                hasConflict = true
+                errorMessage = "Settings changed while this editor was open. Reload the latest rule before saving."
+            } else { errorMessage = AppModel.safeMessage(error) }
+        } catch { errorMessage = AppModel.safeMessage(error) }
+    }
+
+    @MainActor private func remove() async {
+        saving = true; errorMessage = nil; defer { saving = false }
+        do {
+            try await model.setAlertRule(instanceID: instanceID, rule: nil, expectedRevision: expectedRevision)
+            dismiss()
+        } catch let error as StorageError {
+            if case .revisionConflict = error {
+                hasConflict = true
+                errorMessage = "Settings changed while this editor was open. Reload the latest rule before removing it."
+            } else { errorMessage = AppModel.safeMessage(error) }
+        } catch { errorMessage = AppModel.safeMessage(error) }
+    }
+
+    @MainActor private func refreshMetrics() async {
+        await model.refresh(instanceID)
+        reloadDraft()
+    }
+
+    @MainActor private func reloadDraft() {
+        guard let instance else { errorMessage = "This provider was removed."; return }
+        let rule = instance.alertRule
+        expectedRevision = model.document.revision
+        originalRule = rule
+        draftRuleID = rule?.id ?? UUID()
+        metricID = rule?.metricID ?? instance.latestSnapshot?.metrics.first?.id ?? ""
+        comparator = rule?.comparator ?? .atOrBelow
+        thresholdText = rule.map { AlertThresholdInput.editorText(for: $0.threshold) } ?? ""
+        thresholdValidationVisible = false
+        hasConflict = false
+        errorMessage = nil
+    }
+}
+
 struct MainAppLoginService: LaunchAtLoginServicing {
     func isEnabled() async -> Bool { SMAppService.mainApp.status == .enabled }
     func setEnabled(_ enabled: Bool) async throws {
@@ -360,6 +675,10 @@ final class AppModel {
     var message: String?
     var refreshing = Set<UUID>()
     var launchAtLogin = false
+    var settingsLoaded = false
+    var notificationAuthorization = NotificationAuthorizationSnapshot(status: .unknown, alertsEnabled: false)
+    var notificationAuthorizationChecking = true
+    var notificationMessage: String?
     private var shuttingDown = false
 
     private let store: AtomicSettingsStore?
@@ -367,6 +686,7 @@ final class AppModel {
     private let coordinator: RefreshCoordinator?
     private let refreshLifecycle: AutomaticRefreshApplicationLifecycle?
     private let loginCoordinator: LaunchAtLoginCoordinator?
+    private let notifications: MacAlertNotificationClient
     private var lifecycleObservers: [(center: NotificationCenter, token: NSObjectProtocol)] = []
 
     var instances: [ProviderInstance] { document.instances }
@@ -378,13 +698,15 @@ final class AppModel {
     }
 
     init() {
+        let notifications = MacAlertNotificationClient()
+        self.notifications = notifications
         guard let url = try? SettingsLocation.appGroupURL() else {
             store = nil; manager = nil; coordinator = nil; refreshLifecycle = nil; loginCoordinator = nil; return
         }
         let store = AtomicSettingsStore(fileURL: url)
         let registry = AdapterRegistry()
         let client = URLSessionHTTPClient()
-        let coordinator = RefreshCoordinator(store: store, registry: registry, client: client)
+        let coordinator = RefreshCoordinator(store: store, registry: registry, client: client, notifications: notifications)
         self.store = store
         self.manager = ProviderInstanceManager(store: store, registry: registry)
         self.coordinator = coordinator
@@ -394,7 +716,10 @@ final class AppModel {
 
         let center = NotificationCenter.default
         lifecycleObservers.append((center, center.addObserver(forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
-            Task { @MainActor in await self?.refreshLifecycle?.catchUp() }
+            Task { @MainActor in
+                await self?.refreshLifecycle?.catchUp()
+                await self?.refreshNotificationAuthorization()
+            }
         }))
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         lifecycleObservers.append((workspaceCenter, workspaceCenter.addObserver(forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -411,6 +736,7 @@ final class AppModel {
         }
         guard !shuttingDown, !Task.isCancelled else { return }
         await load()
+        await refreshNotificationAuthorization()
     }
 
     private func automaticRefreshCompleted() async {
@@ -443,6 +769,7 @@ final class AppModel {
                 launchAtLogin = document.app.launchAtLogin
             }
             loadError = nil
+            settingsLoaded = true
         } catch { loadError = Self.safeMessage(error) }
     }
 
@@ -511,6 +838,111 @@ final class AppModel {
         message = nil
         do { launchAtLogin = try await loginCoordinator.setEnabled(enabled); await load(); message = nil }
         catch { await load(); message = "Could not update launch at login" }
+    }
+
+    func refreshNotificationAuthorization() async {
+        guard !shuttingDown else { return }
+        notificationAuthorizationChecking = true
+        notificationAuthorization = await notifications.authorizationSnapshot()
+        notificationAuthorizationChecking = false
+    }
+
+    /// This is called only by the explicit Enable Notifications button.
+    func requestNotificationAuthorization() async {
+        guard !shuttingDown else { return }
+        notificationMessage = nil
+        do { _ = try await notifications.requestAuthorization() }
+        catch { notificationMessage = "macOS did not complete the notification permission request." }
+        // A request result is never treated as final.
+        await refreshNotificationAuthorization()
+        if notificationAuthorization.isSendCapable {
+            await setNotificationsEnabled(true)
+        }
+    }
+
+    func setNotificationsEnabled(_ enabled: Bool) async {
+        guard !shuttingDown, let manager else { return }
+        message = nil
+        do {
+            document = try await manager.setNotificationsEnabled(enabled, expectedRevision: document.revision)
+            relevantCommit()
+        } catch {
+            let operationMessage = Self.safeMessage(error)
+            await load()
+            message = operationMessage
+        }
+    }
+
+    func setAlertRule(instanceID: UUID, rule: AlertRule?, expectedRevision: UInt64) async throws {
+        guard !shuttingDown else { throw CancellationError() }
+        guard let manager else { throw StorageError.appGroupUnavailable }
+        do {
+            document = try await manager.setAlertRule(instanceID: instanceID, rule: rule, expectedRevision: expectedRevision)
+            relevantCommit()
+        } catch let error as StorageError {
+            if case .revisionConflict = error, let latest = try? await manager.load() { document = latest }
+            throw error
+        }
+    }
+
+    func openSystemSettings() {
+        guard let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.systempreferences") else {
+            notificationMessage = "System Settings could not be opened. Open it manually, then choose Notifications → QuotaMeter."
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { [weak self] _, error in
+            guard error != nil else { return }
+            Task { @MainActor in
+                self?.notificationMessage = "System Settings could not be opened. Open it manually, then choose Notifications → QuotaMeter."
+            }
+        }
+    }
+
+    func alertStatus(for instance: ProviderInstance) -> Presentation? {
+        guard let rule = instance.alertRule else { return nil }
+        let metric = instance.latestSnapshot?.metrics.first(where: { $0.id == rule.metricID })
+        guard let episode = instance.latestAlertEpisode else {
+            guard AlertPresentationPolicy.metricIsEvaluable(for: instance), let metric else {
+                return .init(text: "Alert paused · Metric unavailable or incompatible", symbol: "pause.circle")
+            }
+            if instance.latestError != nil || Date().timeIntervalSince(instance.latestSnapshot?.capturedAt ?? .distantPast) > 60 * 60 {
+                let updated = instance.latestSnapshot.map { $0.capturedAt.formatted(.relative(presentation: .named)) } ?? "never"
+                return .init(text: "Alert status unavailable · Data last updated \(updated)", symbol: "questionmark.diamond")
+            }
+            let condition = "\(AlertHumanFormat.condition(rule.comparator)) \(AlertHumanFormat.threshold(rule.threshold))"
+            return .init(text: "Monitoring \(metric.label) · \(condition)", symbol: "bell")
+        }
+        guard AlertPresentationPolicy.metricIsEvaluable(for: instance), let metric else {
+            return .init(text: "Alert paused · Metric unavailable or incompatible", symbol: "pause.circle")
+        }
+        let recency = AlertPresentationPolicy.recency(for: instance, now: .now)
+        guard recency != .pausedMetricUnavailable else {
+            return .init(text: "Alert paused · Metric unavailable or incompatible", symbol: "pause.circle")
+        }
+        let prefix = recency == .lastKnown ? "Last known alert" : "Alert active"
+        let observation = episode.lastObservedAt.formatted(.relative(presentation: .named))
+        let condition = "\(AlertHumanFormat.condition(rule.comparator)) \(AlertHumanFormat.threshold(rule.threshold))"
+        let currentlySendCapable = document.app.notificationsEnabled && notificationAuthorization.isSendCapable
+        var text = "\(prefix) · \(metric.label) \(AlertHumanFormat.value(episode.latestValue)) · \(condition) · observed \(observation)"
+        text += " · \(AlertPersistedDeliveryPresentation.text(for: episode.delivery, currentlySendCapable: currentlySendCapable))"
+        // Current suppression context belongs only to an actual active episode.
+        if !document.app.notificationsEnabled {
+            text += " · App notifications off"
+        } else if notificationAuthorizationChecking {
+            text += " · Checking macOS notification status"
+        } else {
+            switch notificationAuthorization.status {
+            case .notDetermined: text += " · macOS permission not requested"
+            case .denied: text += " · macOS notifications denied"
+            case .authorized where !notificationAuthorization.alertsEnabled,
+                 .provisional where !notificationAuthorization.alertsEnabled:
+                text += " · macOS alerts disabled"
+            case .unknown: text += " · macOS notification status unavailable"
+            case .authorized, .provisional: break
+            }
+        }
+        return .init(text: text, symbol: "exclamationmark.bell.fill")
     }
 
     func status(for instance: ProviderInstance) -> Presentation {

@@ -163,13 +163,69 @@ private func snapshot(_ value: MetricValue, at: TimeInterval = 100, reset: TimeI
         threshold: .money(decimal: try decimal("1.00"), currency: "U\(controls)SD", unit: "threshold\(controls)\(long)"))
     let episode = AlertEpisode(id: episodeOne, ruleID: rule.id, startedAt: .now, lastObservedAt: .now,
         latestValue: .money(decimal: "2.00", currency: "U\(controls)SD", unit: "value\(controls)\(long)"), delivery: .claimed(at: .now))
-    let request = AlertNotificationContent.request(instanceID: UUID(), displayName: "name\(controls)\(long)", rule: rule, episode: episode)
+    let request = AlertNotificationContent.request(instanceID: UUID(), displayName: "name\(controls)\(long)",
+        metricLabel: "visible\(controls)\(long)", rule: rule, episode: episode)
     #expect(request.title.count <= AlertNotificationContent.maximumTitleLength)
     #expect(request.body.count <= AlertNotificationContent.maximumBodyLength)
     #expect(!request.title.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains))
     #expect(!request.body.unicodeScalars.contains(where: CharacterSet.controlCharacters.contains))
     #expect(request.title.contains("name provider"))
-    #expect(request.body.contains("metric provider"))
+    #expect(request.title.contains("threshold reached"))
+    #expect(request.body.contains("visible provider"))
+    #expect(!request.body.contains(rule.metricID))
+    #expect(request.body.contains("2.00 U SD"))
+    #expect(request.body.contains("Alert condition: At or above 1.00 U SD"))
+    #expect(!request.body.contains("/threshold"))
+}
+
+@Test func productionNotificationDelegateIsInstalledSynchronouslyInClientInitializer() throws {
+    let root = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let source = try String(contentsOf: root.appendingPathComponent("App/QuotaMeterApp.swift"), encoding: .utf8)
+    let actorStart = try #require(source.range(of: "actor MacAlertNotificationClient"))
+    let actorEnd = try #require(source.range(of: "\n}\n\n@MainActor", range: actorStart.lowerBound..<source.endIndex))
+    let actorSource = String(source[actorStart.lowerBound..<actorEnd.upperBound])
+    let initializerStart = try #require(actorSource.range(of: "init() {"))
+    let delegateAssignment = try #require(actorSource.range(of: "center.delegate = foregroundDelegate"))
+    #expect(initializerStart.lowerBound < delegateAssignment.lowerBound)
+    #expect(!actorSource.contains("func installForegroundDelegate"))
+    #expect(!source.contains("applicationWillFinishLaunching"))
+    #expect(!source.contains("notificationInstallTask"))
+}
+
+@Test func notificationContentFormatsHumanPercentAndCount() throws {
+    let percentRule = AlertRule(id: alertRuleID, metricID: "internal", comparator: .atOrBelow,
+        threshold: .percentage(basisPoints: 8_000))
+    let percentEpisode = AlertEpisode(id: episodeOne, ruleID: percentRule.id, startedAt: .now, lastObservedAt: .now,
+        latestValue: .percentage(basisPoints: 8_000), delivery: .claimed(at: .now))
+    let percent = AlertNotificationContent.request(instanceID: UUID(), displayName: "Account", metricLabel: "Remaining",
+        rule: percentRule, episode: percentEpisode)
+    #expect(percent.body == "Remaining is 80%. Alert condition: At or below 80%.")
+    #expect(!percent.body.contains("bp"))
+
+    let moneyRule = AlertRule(id: alertRuleID, metricID: "internal", comparator: .atOrBelow,
+        threshold: .money(decimal: try decimal("10"), currency: "USD", unit: "balance"))
+    let moneyEpisode = AlertEpisode(id: episodeOne, ruleID: moneyRule.id, startedAt: .now, lastObservedAt: .now,
+        latestValue: .money(decimal: "5", currency: "USD", unit: "balance"), delivery: .claimed(at: .now))
+    let money = AlertNotificationContent.request(instanceID: UUID(), displayName: "Account", metricLabel: "Balance",
+        rule: moneyRule, episode: moneyEpisode)
+    #expect(money.body == "Balance is 5 USD. Alert condition: At or below 10 USD.")
+    #expect(!money.body.contains("/balance"))
+
+    let monthlyRule = AlertRule(id: alertRuleID, metricID: "internal", comparator: .atOrBelow,
+        threshold: .money(decimal: try decimal("10"), currency: "USD", unit: "per month"))
+    let monthlyEpisode = AlertEpisode(id: episodeOne, ruleID: monthlyRule.id, startedAt: .now, lastObservedAt: .now,
+        latestValue: .money(decimal: "5", currency: "USD", unit: "per month"), delivery: .claimed(at: .now))
+    let monthly = AlertNotificationContent.request(instanceID: UUID(), displayName: "Account", metricLabel: "Spend",
+        rule: monthlyRule, episode: monthlyEpisode)
+    #expect(monthly.body == "Spend is 5 USD per month. Alert condition: At or below 10 USD per month.")
+
+    let countRule = AlertRule(id: alertRuleID, metricID: "internal", comparator: .atOrAbove,
+        threshold: .count(decimal: try decimal("10"), unit: "requests"))
+    let countEpisode = AlertEpisode(id: episodeOne, ruleID: countRule.id, startedAt: .now, lastObservedAt: .now,
+        latestValue: .count(decimal: "12", unit: "requests"), delivery: .claimed(at: .now))
+    let count = AlertNotificationContent.request(instanceID: UUID(), displayName: "Account", metricLabel: "Calls",
+        rule: countRule, episode: countEpisode)
+    #expect(count.body == "Calls is 12 requests. Alert condition: At or above 10 requests.")
 }
 
 private actor AlertHTTPClient: HTTPClient {
@@ -194,6 +250,7 @@ private actor AlertNotificationFake: AlertNotificationClient {
     var authorization: NotificationAuthorizationSnapshot
     var requests: [AdvisoryNotificationRequest] = []
     var authorizationRequests = 0
+    var addAttempts = 0
     var failAdd = false
     let gate: AuthorizationGate?
     init(_ authorization: NotificationAuthorizationSnapshot, gate: AuthorizationGate? = nil) { self.authorization = authorization; self.gate = gate }
@@ -203,7 +260,11 @@ private actor AlertNotificationFake: AlertNotificationClient {
         return authorization
     }
     func requestAuthorization() async throws -> NotificationAuthorizationSnapshot { authorization }
-    func add(_ request: AdvisoryNotificationRequest) async throws { if failAdd { throw FakeError.failed }; requests.append(request) }
+    func add(_ request: AdvisoryNotificationRequest) async throws {
+        addAttempts += 1
+        if failAdd { throw FakeError.failed }
+        requests.append(request)
+    }
     func setAuthorization(_ value: NotificationAuthorizationSnapshot) { authorization = value }
     func setFailAdd() { failAdd = true }
     enum FakeError: Error { case failed }
@@ -258,12 +319,25 @@ private actor TwoRequestHTTPClient: HTTPClient {
         #expect(try await store.read().instances[0].latestAlertEpisode == nil)
         await http.set(value: "5")
         await notifications.setFailAdd()
+        let addAttemptsBeforeFailure = await notifications.addAttempts
         _ = try await relaunched.refresh(instanceID: instanceID)
         let persisted = try await store.read().instances[0]
         #expect(persisted.latestRefresh?.outcome == .succeeded)
-        #expect(persisted.latestAlertEpisode?.delivery != nil)
+        let failedAddEpisode = try #require(persisted.latestAlertEpisode)
+        guard case .claimed = failedAddEpisode.delivery else {
+            Issue.record("Notification add failure must retain the durable claim")
+            return
+        }
+        #expect(await notifications.addAttempts == addAttemptsBeforeFailure + 1)
+        let status = AlertPersistedDeliveryPresentation.text(for: failedAddEpisode.delivery, currentlySendCapable: true)
+        #expect(status == "Notification claimed for delivery; this episode will not be retried")
+        #expect(!status.localizedCaseInsensitiveContains("sent"))
 
-        let beforeFailureEpisode = persisted.latestAlertEpisode
+        // A later breached observation preserves the claim and does not retry add.
+        _ = try await relaunched.refresh(instanceID: instanceID)
+        #expect(await notifications.addAttempts == addAttemptsBeforeFailure + 1)
+
+        let beforeFailureEpisode = try await store.read().instances[0].latestAlertEpisode
         await http.setFail(true)
         await #expect(throws: AdapterError.transport) { try await relaunched.refresh(instanceID: instanceID) }
         #expect(try await store.read().instances[0].latestAlertEpisode == beforeFailureEpisode)
@@ -445,8 +519,10 @@ private actor TwoRequestHTTPClient: HTTPClient {
         let changed = AlertRule(id: UUID(), metricID: "total:USD", comparator: .atOrAbove, threshold: first.threshold)
         document = try await manager.setAlertRule(instanceID: id, rule: changed, expectedRevision: document.revision)
         #expect(document.instances[0].latestAlertEpisode == nil)
-        await #expect(throws: StorageError.revisionConflict(expected: document.revision - 1, actual: document.revision)) {
-            try await manager.setNotificationsEnabled(false, expectedRevision: document.revision - 1)
+        let editorOpeningRevision = document.revision
+        document = try await manager.setNotificationsEnabled(false, expectedRevision: editorOpeningRevision)
+        await #expect(throws: StorageError.revisionConflict(expected: editorOpeningRevision, actual: document.revision)) {
+            try await manager.setAlertRule(instanceID: id, rule: first, expectedRevision: editorOpeningRevision)
         }
 
         var old = try JSONSerialization.jsonObject(with: DocumentCodec.encoder().encode(document)) as! [String: Any]

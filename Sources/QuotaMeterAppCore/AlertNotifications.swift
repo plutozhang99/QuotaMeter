@@ -42,11 +42,12 @@ public enum AlertNotificationContent {
     public static let maximumTitleLength = 120
     public static let maximumBodyLength = 400
 
-    public static func request(instanceID: UUID, displayName: String, rule: AlertRule, episode: AlertEpisode) -> AdvisoryNotificationRequest {
+    public static func request(instanceID: UUID, displayName: String, metricLabel: String, rule: AlertRule, episode: AlertEpisode) -> AdvisoryNotificationRequest {
         let name = safeField(displayName, limit: 80)
-        let metric = safeField(rule.metricID, limit: 80)
-        let title = bounded("Quota alert: \(name)", limit: maximumTitleLength)
-        let body = bounded("\(metric): \(format(episode.latestValue)) is \(rule.comparator == .atOrBelow ? "at or below" : "at or above") \(format(rule.threshold)).", limit: maximumBodyLength)
+        let metric = safeField(metricLabel, limit: 80)
+        let title = bounded("\(name) threshold reached", limit: maximumTitleLength)
+        let condition = rule.comparator == .atOrBelow ? "At or below" : "At or above"
+        let body = bounded("\(metric) is \(format(episode.latestValue)). Alert condition: \(condition) \(format(rule.threshold)).", limit: maximumBodyLength)
         return .init(identifier: "quotameter.alert.\(instanceID.uuidString.lowercased()).\(rule.id.uuidString.lowercased()).\(episode.id.uuidString.lowercased())",
             title: title, body: body)
     }
@@ -57,20 +58,35 @@ public enum AlertNotificationContent {
         return bounded(collapsed, limit: limit)
     }
     private static func bounded(_ value: String, limit: Int) -> String { String(value.prefix(limit)) }
+    private static func percentage(_ points: Int) -> String {
+        let whole = points / 100
+        let fraction = points % 100
+        if fraction == 0 { return "\(whole)%" }
+        if fraction % 10 == 0 { return "\(whole).\(fraction / 10)%" }
+        return String(format: "%d.%02d%%", whole, fraction)
+    }
     private static func format(_ value: MetricValue) -> String {
         switch value {
-        case let .percentage(points): return "\(points) bp"
+        case let .percentage(points): return percentage(points)
         case let .money(decimal, currency, unit):
-            return "\(safeField(decimal, limit: 64)) \(safeField(currency, limit: 24))/\(safeField(unit, limit: 48))"
+            return money(decimal, currency: currency, unit: unit)
         case let .count(decimal, unit): return "\(safeField(decimal, limit: 64)) \(safeField(unit, limit: 48))"
         }
     }
     private static func format(_ value: AlertThreshold) -> String {
         switch value {
-        case let .percentage(points): return "\(points) bp"
+        case let .percentage(points): return percentage(points)
         case let .money(decimal, currency, unit):
-            return "\(safeField(decimal.text, limit: 64)) \(safeField(currency, limit: 24))/\(safeField(unit, limit: 48))"
+            return money(decimal.text, currency: currency, unit: unit)
         case let .count(decimal, unit): return "\(safeField(decimal.text, limit: 64)) \(safeField(unit, limit: 48))"
         }
+    }
+    private static func money(_ decimal: String, currency: String, unit: String) -> String {
+        let safeDecimal = safeField(decimal, limit: 64)
+        let safeCurrency = safeField(currency, limit: 24)
+        let safeUnit = safeField(unit, limit: 48)
+        return safeUnit.caseInsensitiveCompare("balance") == .orderedSame
+            ? "\(safeDecimal) \(safeCurrency)"
+            : "\(safeDecimal) \(safeCurrency) \(safeUnit)"
     }
 }

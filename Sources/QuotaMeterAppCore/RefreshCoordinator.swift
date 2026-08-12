@@ -207,8 +207,10 @@ public actor RefreshCoordinator {
                       instance.latestRefresh?.outcome == .succeeded, datesMatch(instance.latestRefresh?.attemptedAt, attemptedAt),
                       schedulesMatch(instance.refreshSchedule, schedule), episodesMatch(instance.latestAlertEpisode, reduction?.episode) else { throw error }
             }
-            if reduction?.shouldDeliver == true, let rule = source.alertRule, let episode = reduction?.episode {
-                let request = AlertNotificationContent.request(instanceID: source.id, displayName: source.displayName, rule: rule, episode: episode)
+            if reduction?.shouldDeliver == true, let rule = source.alertRule, let episode = reduction?.episode,
+               let metricLabel = snapshot.metrics.first(where: { $0.id == rule.metricID })?.label {
+                let request = AlertNotificationContent.request(instanceID: source.id, displayName: source.displayName,
+                                                               metricLabel: metricLabel, rule: rule, episode: episode)
                 // The claim is already durable. Delivery errors remain advisory.
                 try? await notifications.add(request)
             }
