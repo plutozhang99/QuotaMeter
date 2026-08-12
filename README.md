@@ -79,3 +79,11 @@ xcodebuild -project QuotaMeter.xcodeproj -scheme QuotaMeter -configuration Debug
 ```
 
 These unsigned checks do not validate signing, App Group provisioning, launch-at-login registration, notifications, or widget installation. Exercise those later with a developer team.
+
+### Signing and App Groups for forks
+
+The checked-in identifiers are the official defaults: Team ID `W3XNB8ZJWM`, app bundle ID `win.plutostudio.quotameter`, widget bundle ID `win.plutostudio.quotameter.widget`, and Team-ID-first macOS App Group `W3XNB8ZJWM.group.com.quotameter.shared`.
+
+Fork builders must replace both bundle IDs and the Team ID with values from their Apple Developer account. Define a Team-ID-first App Group for that team, then use the exact same group identifier in `Config/App.entitlements`, `Config/Widget.entitlements`, and `Sources/QuotaMeterDomain/Schema.swift`. After changing identifiers, clean the build folder, remove old installed builds if necessary, rebuild both targets, and verify the signed app and widget entitlements (for example with `codesign -d --entitlements :- <path>`).
+
+Changing the App Group identifier selects a new container. Existing `settings.json` data in the old container is not migrated automatically.

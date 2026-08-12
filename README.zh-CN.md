@@ -79,3 +79,11 @@ xcodebuild -project QuotaMeter.xcodeproj -scheme QuotaMeter -configuration Debug
 ```
 
 这些未签名检查无法验证签名、App Group 配置、登录时启动注册、通知或小组件安装；这些项目仍需之后使用开发者团队进行验证。
+
+### Fork 的签名与 App Group 配置
+
+仓库中签入的是官方默认标识：Team ID `W3XNB8ZJWM`、应用 Bundle ID `win.plutostudio.quotameter`、小组件 Bundle ID `win.plutostudio.quotameter.widget`，以及 Team ID 在前的 macOS App Group `W3XNB8ZJWM.group.com.quotameter.shared`。
+
+Fork 构建者必须将两个 Bundle ID 和 Team ID 替换为自己 Apple Developer 账户中的值，并为该团队创建 Team ID 在前的 App Group。随后，必须在 `Config/App.entitlements`、`Config/Widget.entitlements` 和 `Sources/QuotaMeterDomain/Schema.swift` 中使用完全相同的 App Group 标识。更改标识后，请清理构建目录，必要时删除已安装的旧版本，重新构建应用和小组件两个 target，并检查已签名应用与小组件的 entitlements（例如使用 `codesign -d --entitlements :- <路径>`）。
+
+更改 App Group 标识会选择一个新的容器；旧容器中的现有 `settings.json` 数据不会自动迁移。

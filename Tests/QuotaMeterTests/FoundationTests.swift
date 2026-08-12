@@ -34,6 +34,10 @@ private func sampleDocument() -> SettingsDocument {
     )
 }
 
+@Test func productAppGroupIdentifierUsesTeamIDFirstMacOSFormat() {
+    #expect(ProductConstants.appGroupIdentifier == "W3XNB8ZJWM.group.com.quotameter.shared")
+}
+
 @Test func schemaRoundTripUsesTaggedValuesAndRFC3339() throws {
     let source = sampleDocument()
     let data = try DocumentCodec.encoder().encode(source)

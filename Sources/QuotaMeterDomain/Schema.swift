@@ -7,7 +7,7 @@ public enum SchemaConstants {
 }
 
 public enum ProductConstants {
-    public static let appGroupIdentifier = "group.com.quotameter.shared"
+    public static let appGroupIdentifier = "W3XNB8ZJWM.group.com.quotameter.shared"
     public static let settingsFileName = "settings.json"
     public static let ownedTemporaryPrefix = ".settings."
     public static let ownedTemporarySuffix = ".tmp"
